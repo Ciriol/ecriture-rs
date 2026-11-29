@@ -28,13 +28,13 @@ OUT = os.path.join(CACHE, "online")
 class TinyTransformer(nn.Module):
     """Linear(8->D) + pos. emb. + N couches transformer (pre-norm) + Linear(D->C)."""
 
-    def __init__(self, f_in, d, layers, heads, ff, n_classes, max_t=2048):
+    def __init__(self, f_in, d, layers, heads, ff, n_classes, max_t=2048, dropout=0.1):
         super().__init__()
         self.inp = nn.Linear(f_in, d)
         self.pos = nn.Embedding(max_t, d)
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d, nhead=heads, dim_feedforward=ff,
-            batch_first=True, norm_first=True, dropout=0.1, activation="gelu",
+            batch_first=True, norm_first=True, dropout=dropout, activation="gelu",
         )
         self.enc = nn.TransformerEncoder(enc_layer, num_layers=layers)
         self.norm = nn.LayerNorm(d)
@@ -82,7 +82,32 @@ def main():
     ap.add_argument("--train-limit", type=int, default=20000)
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--export-only", action="store_true",
+                    help="ré-exporte model.pth en ONNX sans dropout (sans entraîner)")
     args = ap.parse_args()
+
+    if args.export_only:
+        sd = torch.load(os.path.join(args.out, "model.pth"), map_location="cpu", weights_only=True)
+        d = sd["inp.weight"].shape[0]
+        layers = sum(1 for k in sd if k.startswith("enc.layers.") and k.endswith("self_attn.in_proj_weight"))
+        ff = sd["enc.layers.0.linear1.weight"].shape[0]
+        n_classes = sd["out.weight"].shape[0]
+        m = TinyTransformer(8, d, layers, args.heads, ff, n_classes, dropout=0.0)
+        m.load_state_dict(sd)
+        m.eval()
+        os.makedirs(args.out, exist_ok=True)
+        onnx_path = os.path.join(args.out, "model.onnx")
+        torch.onnx.export(m, torch.randn(1, 16, 8), onnx_path,
+                          input_names=["x"], output_names=["logits"],
+                          dynamic_axes={"x": {1: "T"}, "logits": {1: "T"}},
+                          opset_version=17)
+        import onnx
+        mo = onnx.load(onnx_path)
+        onnx.save_model(mo, onnx_path, save_as_external_data=False)
+        if os.path.exists(onnx_path + ".data"):
+            os.remove(onnx_path + ".data")
+        print("export OK:", onnx_path, os.path.getsize(onnx_path), "o")
+        return
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -98,25 +123,16 @@ def main():
     Ts = t.column("T").to_pylist()
     feats_col = t.column("feats")
 
-    # charset depuis les textes train
-    chars = sorted(set("".join(texts[i] for i, s in enumerate(splits) if s == "train")))
-    syms = ["<ctc>", "<space>"] + chars
+    # charset depuis les textes train ; l'espace est <space>, jamais un
+    # caractère littéral (sinon la ligne syms.txt "  N" casse le parser)
+    chars = sorted(c for c in set("".join(texts[i] for i, s in enumerate(splits) if s == "train")) if not c.isspace())
+    syms = ["<ctc>", "<space>", "<unk>"] + chars
     c2i = {c: i for i, c in enumerate(syms)}
     n_classes = len(syms)
     print(f"charset: {n_classes} classes ({len(chars)} caractères)")
 
     def enc_text(s):
-        return [c2i.get(c, 1) for c in s]  # <space>=1 fallback (inconnu -> space ? non : <unk>)
-
-    # <unk> n'existe pas : on mappe les caractères inconnus vers <space> (1)
-    # -> mieux : on ajoute <unk>=2. Reconstruisons proprement :
-    syms = ["<ctc>", "<space>", "<unk>"] + chars
-    c2i = {c: i for i, c in enumerate(syms)}
-    n_classes = len(syms)
-    print(f"charset final: {n_classes} classes")
-
-    def enc_text(s):
-        return [c2i.get(c, 2) for c in s]
+        return [c2i.get("<space>" if c.isspace() else c, 2) for c in s]  # blanc -> <space>, inconnu -> <unk>
 
     def load_split(name):
         X, Y, meta = [], [], []
@@ -204,11 +220,16 @@ def main():
         if vcer < best_cer:
             best_cer = vcer
             torch.save(model.state_dict(), os.path.join(args.out, "model.pth"))
-            # export ONNX, axe T dynamique
+            # export ONNX, axe T dynamique — avec un clone SANS dropout et en
+            # eval (sinon le graphe embarque des noeuds Dropout que rten refuse)
             dummy = torch.randn(1, 16, 8)
             onnx_path = os.path.join(args.out, "model.onnx")
+            m_export = TinyTransformer(8, args.d, args.layers, args.heads, args.ff,
+                                       n_classes, dropout=0.0)
+            m_export.load_state_dict(model.state_dict())
+            m_export.eval()
             torch.onnx.export(
-                model.cpu(), dummy, onnx_path,
+                m_export, dummy, onnx_path,
                 input_names=["x"], output_names=["logits"],
                 dynamic_axes={"x": {1: "T"}, "logits": {1: "T"}},
                 opset_version=17,

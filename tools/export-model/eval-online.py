@@ -47,13 +47,12 @@ def main():
     args = ap.parse_args()
 
     torch.set_num_threads(os.cpu_count() or 8)
-    syms = [l.rstrip("\n").split(" ")[0] for l in open(args.syms, encoding="utf-8")]
-    # lignes "sym idx" -> on prend le dernier token comme index
-    syms = {}
+    # syms.txt : "<sym> <idx>" par ligne ; <space> = espace
+    i2c = {}
     for l in open(args.syms, encoding="utf-8"):
         parts = l.rstrip("\n").rsplit(" ", 1)
-        syms[int(parts[1])] = parts[0]
-    n_classes = len(syms)
+        i2c[int(parts[1])] = parts[0]
+    n_classes = len(i2c)
 
     sd = torch.load(args.model, map_location="cpu", weights_only=True)
     # infère l'arch depuis les poids

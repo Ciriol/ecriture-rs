@@ -64,10 +64,13 @@ struct InkApp {
     model_index: usize,
     /// Description du modèle actif (backend, taille d'entrée, erreur...).
     model_desc: String,
+    /// Modèle de trajectoires (online rten) actif, affiché dans l'UI :
+    /// `Some("model.onnx (embarqué|cache|custom)")` si chargé, None sinon.
+    online_model: Option<String>,
     /// Un chargement de modèle est en cours en arrière-plan.
     model_loading: bool,
     /// Réception du reconnaisseur chargé en arrière-plan (bascule à chaud).
-    model_rx: Option<Receiver<(Box<dyn Recognizer>, String)>>,
+    model_rx: Option<Receiver<(Box<dyn Recognizer>, String, Option<String>)>>,
     /// Config CLI (pour recharger un modèle avec les mêmes options).
     cfg: Config,
     /// Options de décodage (beam, lexique...) appliquées à chaque modèle.
@@ -99,6 +102,7 @@ impl InkApp {
     fn new(
         recognizer: Box<dyn Recognizer>,
         model_desc: String,
+        online_model: Option<String>,
         model_sources: Vec<ModelSource>,
         model_index: usize,
         cfg: Config,
@@ -119,6 +123,7 @@ impl InkApp {
             decode_opts,
             Some(rx),
         );
+        app.online_model = online_model;
         // --record-input : enregistre chaque frame dans un fichier JSONL.
         app.recorder = cfg.record_input.as_ref().map(|p| {
             let f = std::fs::File::create(p).unwrap_or_else(|e| {
@@ -164,6 +169,7 @@ impl InkApp {
             model_sources,
             model_index,
             model_desc,
+            online_model: None,
             model_loading: false,
             model_rx: None,
             cfg,
@@ -252,22 +258,24 @@ impl InkApp {
         self.model_rx = Some(rx);
         self.model_loading = true;
         self.model_desc = format!("chargement de {} ...", src.label());
+        self.online_model = None;
         std::thread::spawn(move || {
             let device = candle_core::Device::Cpu;
-            let (rec, desc) = build_recognizer(&src, &cfg, opts, &device);
-            let _ = tx.send((rec, desc));
+            let (rec, desc, online) = build_recognizer(&src, &cfg, opts, &device);
+            let _ = tx.send((rec, desc, online));
             ctx.request_repaint();
         });
     }
 
     /// Bascule sur le modèle reçu de l'arrière-plan et re-reconnaît ce qui
     /// est à l'écran avec le nouveau modèle.
-    fn apply_loaded_model(&mut self, rec: Box<dyn Recognizer>, desc: String) {
+    fn apply_loaded_model(&mut self, rec: Box<dyn Recognizer>, desc: String, online: Option<String>) {
         self.model_rx = None;
         self.model_loading = false;
         eprintln!("modèle actif : {desc}");
         self.recognizer = rec;
         self.model_desc = desc;
+        self.online_model = online;
         if self.strokes.len() > self.finalized {
             self.recognize_window();
         } else if !self.strokes.is_empty() {
@@ -580,8 +588,8 @@ impl InkApp {
 
         // Modèle chargé en arrière-plan : on bascule dessus.
         let loaded = self.model_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some((rec, desc)) = loaded {
-            self.apply_loaded_model(rec, desc);
+        if let Some((rec, desc, online)) = loaded {
+            self.apply_loaded_model(rec, desc, online);
         }
         if self.model_loading {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
@@ -647,6 +655,26 @@ impl InkApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&self.model_desc).small().color(desc_color),
+                        )
+                        .truncate(),
+                    );
+                    // Indicateur explicite du modèle de trajectoires (online rten)
+                    // actif : le desc ci-dessus est tronqué et ne le montre pas.
+                    let (online_txt, online_color) = match &self.online_model {
+                        Some(o) if self.model_loading => {
+                            ("online rten : chargement…".to_string(), egui::Color32::GOLD)
+                        }
+                        Some(o) => {
+                            (format!("online rten : {o}"), egui::Color32::DARK_GREEN)
+                        }
+                        None => (
+                            "sans modèle online (CRNN image seul)".to_string(),
+                            egui::Color32::GRAY,
+                        ),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(online_txt).small().color(online_color),
                         )
                         .truncate(),
                     );
@@ -1287,21 +1315,26 @@ fn load_digit_classifier(cfg: &Config) -> Option<DigitClassifier> {
 /// construit un `DigitRecognizer` (chiffres isolés) ; les autres sources CRNN
 /// sont enveloppées dans un `HybridRecognizer` qui route les glyphes isolés
 /// vers le classifieur LR-MNIST quand il est actif (--digits).
+/// Retourne (reconnaisseur, description, modèle online actif) : le 3e élément
+/// vaut `Some("model.onnx (embarqué|cache|custom)")` quand un modèle de
+/// trajectoires rten est chargé par-dessus, None sinon (affiché dans l'UI).
 fn build_recognizer(
     src: &ModelSource,
     cfg: &Config,
     opts: DecodeOptions,
     device: &candle_core::Device,
-) -> (Box<dyn Recognizer>, String) {
+) -> (Box<dyn Recognizer>, String, Option<String>) {
     if matches!(src, ModelSource::Digits) {
         return match load_digit_classifier(cfg) {
             Some(clf) => (
                 Box::new(DigitRecognizer::new(clf)),
                 src.label(),
+                None,
             ),
             None => (
                 Box::new(MockRecognizer),
                 format!("{} · désactivé (--digits off) → reconnaissance simulée", src.label()),
+                None,
             ),
         };
     }
@@ -1342,6 +1375,22 @@ fn build_recognizer(
                 ecriture_rs::online::find_embedded_online()
                     .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
             });
+            // Libellé affiché dans l'UI pour le modèle online actif.
+            let online_info = online_model.as_ref().map(|p| {
+                let path = std::path::Path::new(p);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone());
+                let tag = if p.contains("assets/online") {
+                    "embarqué"
+                } else if path.starts_with(ecriture_rs::model::cache_dir()) {
+                    "cache"
+                } else {
+                    "custom"
+                };
+                format!("{name} ({tag})")
+            });
             if let Some(onnx) = &online_model {
                 let onnx_path = std::path::PathBuf::from(onnx);
                 let syms = cfg.online_syms.clone().unwrap_or_else(|| {
@@ -1373,20 +1422,22 @@ fn build_recognizer(
                 ) {
                     Ok(online) => {
                         desc.push_str(&format!(" · online rten {onnx}"));
-                        (Box::new(online), desc)
+                        (Box::new(online), desc, online_info)
                     }
                     Err(e) => (
                         Box::new(MockRecognizer),
                         format!("{desc} · ERREUR online ({e:#}) → reconnaissance simulée"),
+                        None,
                     ),
                 }
             } else {
-                (rec, desc)
+                (rec, desc, online_info)
             }
         }
         Err(e) => (
             Box::new(MockRecognizer),
             format!("{} · ERREUR ({e:#}) → reconnaissance simulée", src.label()),
+            None,
         ),
     }
 }
@@ -1627,7 +1678,7 @@ fn main() -> eframe::Result<()> {
     let src = initial_source(&cfg);
     eprintln!("source modèle : {}", src.label());
     let device = candle_core::Device::Cpu;
-    let (recognizer, model_desc) = build_recognizer(&src, &cfg, decode_opts.clone(), &device);
+    let (recognizer, model_desc, online_model) = build_recognizer(&src, &cfg, decode_opts.clone(), &device);
     eprintln!("modèle actif : {model_desc}");
     let model_sources = model_choices(&src);
     let model_index = model_sources.iter().position(|s| s == &src).unwrap_or(0);
@@ -1654,6 +1705,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(InkApp::new(
                 recognizer,
                 model_desc,
+                online_model,
                 model_sources,
                 model_index,
                 cfg.clone(),
@@ -1732,12 +1784,13 @@ mod tests {
     #[test]
     fn build_recognizer_digits_construit_digit_recognizer() {
         let cfg = Config::default();
-        let (mut rec, desc) = build_recognizer(
+        let (mut rec, desc, online) = build_recognizer(
             &ModelSource::Digits,
             &cfg,
             DecodeOptions::default(),
             &candle_core::Device::Cpu,
         );
+        assert!(online.is_none()); // la source Digits n'embarque pas le modèle online
         assert!(desc.contains("LR softmax MNIST"), "desc={desc}");
         // Un glyphe isolé -> un chiffre 0-9 (pas le mock).
         use ecriture_rs::ink::Point;
@@ -1783,7 +1836,7 @@ mod tests {
     fn build_recognizer_repli_sur_mock_si_fichier_absent() {
         let cfg = Config::default();
         let src = ModelSource::Local(PathBuf::from("/nonexistent/model.pth"));
-        let (mut rec, desc) =
+        let (mut rec, desc, _online) =
             build_recognizer(&src, &cfg, DecodeOptions::default(), &candle_core::Device::Cpu);
         assert!(desc.contains("ERREUR"), "desc={desc}");
         assert_eq!(rec.recognize_strokes(&[]).unwrap(), "[reconnaissance simulée]");

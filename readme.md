@@ -154,23 +154,6 @@ ecriture-rs/
 └── LICENSE.md
 ```
 
-## Organisation multi-machines (dev ↔ yogarch)
-
-Deux machines, deux rôles :
-
-| Machine | Rôle |
-|---|---|
-| poste de dev (32 Go RAM) | modèles de reconnaissance, conversions de poids, entraînements, tests de parité gourmands (`cargo test --release -- --ignored`) |
-| **yogarch** (`192.168.1.34`, plateforme cible, ~8 Go RAM) | interface (fenêtre, tablette evdev, souris/hover), tests directs sur la cible via `uinput-pilot` + record/replay |
-
-- SSH vers yogarch : alias `yogarch` (`~/.ssh/config`) + clé
-  `~/.ssh/id_perso_yogarch` (ed25519, générée sur yogarch puis privée
-  rapatriée ici, 600 ; la privée a été supprimée de yogarch).
-- Pour lancer une tâche lourde sur yogarch : `ssh ciriol@192.168.1.34 'cd
-  ~/Projets/ecriture-rs && cargo test --release -- --ignored bench_iam'`.
-- Pilotage sans confirmation : wrappers `yog '<cmd>'` et `yog-scp <src> <dst>`
-  dans `~/.local/bin` (clé `id_perso_yogarch`, repli askpass).
-
 ## Tests
 
 ```bash

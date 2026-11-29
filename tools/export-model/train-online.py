@@ -127,7 +127,11 @@ def main():
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(os.cpu_count() or 8)
-    dev = "cpu"
+    # GPU si disponible (admin-dev : T600), sinon CPU.
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if dev == "cuda":
+        p = torch.cuda.get_device_properties(0)
+        print(f"GPU: {torch.cuda.get_device_name(0)} ({p.total_memory / 1e9:.1f} Go VRAM)")
     print(f"threads torch: {torch.get_num_threads()}, device: {dev}")
 
     t = pq.read_table(BASE)
@@ -184,12 +188,12 @@ def main():
     def collate(xs, ys):
         Tm = max(len(x) for x in xs)
         B = len(xs)
-        x = torch.zeros(B, Tm, 8)
-        ilens = torch.tensor([t_out(len(v)) for v in xs], dtype=torch.long)
+        x = torch.zeros(B, Tm, 8, device=dev)
+        ilens = torch.tensor([t_out(len(v)) for v in xs], dtype=torch.long, device=dev)
         for i, v in enumerate(xs):
             x[i, : len(v)] = torch.from_numpy(v)
-        tlens = torch.tensor([len(v) for v in ys], dtype=torch.long)
-        y = torch.zeros(B, max(tlens), dtype=torch.long)
+        tlens = torch.tensor([len(v) for v in ys], dtype=torch.long, device=dev)
+        y = torch.zeros(B, max(tlens), dtype=torch.long, device=dev)
         for i, v in enumerate(ys):
             y[i, : len(v)] = torch.tensor(v, dtype=torch.long)
         return x, ilens, y, tlens
@@ -237,10 +241,10 @@ def main():
             torch.save(model.state_dict(), os.path.join(args.out, "model.pth"))
             # export ONNX, axe T dynamique — avec un clone SANS dropout et en
             # eval (sinon le graphe embarque des noeuds Dropout que rten refuse)
-            dummy = torch.randn(1, 16, 8)
+            dummy = torch.randn(1, 16, 8, device=dev)
             onnx_path = os.path.join(args.out, "model.onnx")
             m_export = TinyTransformer(8, args.d, args.layers, args.heads, args.ff,
-                                       n_classes, dropout=0.0)
+                                       n_classes, dropout=0.0).to(dev)
             m_export.load_state_dict(model.state_dict())
             m_export.eval()
             torch.onnx.export(
@@ -268,7 +272,7 @@ def main():
     # éval finale test
     model.load_state_dict(torch.load(os.path.join(args.out, "model.pth"), weights_only=True))
     tcer, ms = evaluate(Xte, Yte, limit=1500)
-    print(f"== TEST CER={tcer:.4f}  latence={ms:.1f} ms/ech (CPU {torch.get_num_threads()} threads)")
+    print(f"== TEST CER={tcer:.4f}  latence={ms:.1f} ms/ech (device={dev}, {torch.get_num_threads()} threads CPU)")
 
 
 if __name__ == "__main__":

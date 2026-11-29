@@ -178,6 +178,59 @@ def load_mathwriting(zip_path, split_tag, limit, rng):
     return out
 
 
+# ---------------------------------------------------------------- UJIpenChars2 (UCI)
+def load_ujipenchars(path, rng, max_per_char=None):
+    """UJIpenChars2 (UNipen .txt) -> [(id, 'ujipenchars', split, label, strokes)].
+    Pas de timestamps dans UNipen : t = index*16 ms synthétique, pression 1.0."""
+    samples = []
+    cur_label, strokes, n_strokes, in_points = None, [], 0, 0
+    per_char = {}
+
+    def flush():
+        nonlocal cur_label, strokes, n_strokes, in_points
+        if cur_label is not None and strokes:
+            if max_per_char is None or per_char.get(cur_label, 0) < max_per_char:
+                per_char[cur_label] = per_char.get(cur_label, 0) + 1
+                samples.append((f"ujipenchars/{len(samples):06d}", cur_label, strokes.copy()))
+        cur_label, strokes, n_strokes, in_points = None, [], 0, 0
+
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("//"):
+                continue
+            if line.startswith("WORD"):
+                flush()
+                parts = line.split()
+                cur_label = parts[1] if len(parts) > 1 else None
+            elif line.startswith("NUMSTROKES"):
+                n_strokes = int(line.split()[1]) if len(line.split()) > 1 else 0
+            elif line.startswith("POINTS"):
+                in_points = int(line.split()[1])
+                pts_part = line.split("#", 1)[1] if "#" in line else ""
+                vals = [float(v) for v in pts_part.split()]
+                arr = np.array(vals[: 2 * (len(vals) // 2)], dtype=np.float64).reshape(-1, 2)
+                pts = np.column_stack([
+                    arr[:, 0], arr[:, 1],
+                    np.arange(len(arr), dtype=np.float64) * 0.016,
+                    np.ones(len(arr)),
+                ])
+                if len(pts):
+                    strokes.append(pts)
+            elif line.startswith("DELAY"):
+                pass  # pas de gestion du délai inter-strokes ici
+    flush()
+    # split 90/5/5 aléatoire
+    rng.shuffle(samples)
+    n = len(samples)
+    out = []
+    for i, (sid, label, strokes) in enumerate(samples):
+        split = "train" if i < int(0.9 * n) else ("val" if i < int(0.95 * n) else "test")
+        out.append((sid, "ujipenchars", split, label, strokes))
+    print(f"UJIpenChars2: {len(out)} glyphes (labels distincts: {len(per_char)})")
+    return out
+
+
 # ---------------------------------------------------------------- main
 def main():
     rng = np.random.default_rng(42)
@@ -188,6 +241,9 @@ def main():
         samples += load_mathwriting(mw_zip, "Train", 40000, rng)
         samples += load_mathwriting(mw_zip, "Val", 3000, rng)
         samples += load_mathwriting(mw_zip, "Test", 3000, rng)
+    uji = os.path.join(DS, "ujipenchars2.txt")
+    if os.path.exists(uji):
+        samples += load_ujipenchars(uji, rng)
 
     # IAM -> split aléatoire 90/5/5
     rng.shuffle(iam)

@@ -13,6 +13,8 @@
 #   -> 409), aucun miroir libre trouvé (HF/Zenodo/GitHub) — remplacé par
 #   MathWriting+ pour le français online. Le zip officiel reste à récupérer
 #   manuellement si un jour réouvert ; déposer alors IRONOFF/ dans datasets/.
+# - UJIpenChars2 (glyphes isolés, UNipen, UCI ML Repository) :
+#   https://archive.ics.uci.edu/dataset/... uji-penchars version2
 set -eu
 
 CACHE="${ECRITURE_CACHE:-$HOME/.cache/ecriture-rs}/datasets"
@@ -50,6 +52,13 @@ for n in names:
     z.extract(n, out)
 print("OK")
 EOF
+fi
+
+# --- UJIpenChars2 (UCI) ---
+if [ ! -f "$CACHE/ujipenchars2.txt" ]; then
+    echo "== UJIpenChars2 (UCI ML Repository)"
+    curl -sL -o "$CACHE/ujipenchars2.txt" \
+        "https://archive.ics.uci.edu/ml/machine-learning-databases/uji-penchars/version2/ujipenchars2.txt"
 fi
 
 echo "== base prête dans $CACHE"

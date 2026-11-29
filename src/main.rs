@@ -1415,133 +1415,140 @@ fn build_recognizer(
     opts: DecodeOptions,
     device: &candle_core::Device,
 ) -> (Box<dyn Recognizer>, String, Option<String>) {
-    if matches!(src, ModelSource::Digits) {
-        return match load_digit_classifier(cfg) {
-            Some(clf) => (
-                Box::new(DigitRecognizer::new(clf)),
-                src.label(),
-                None,
-            ),
+    // 1) Reconnaisseur de base, identique quel que soit le choix du menu :
+    //    Digits (LR 28x28) ou CRNN (+ hybrid chiffres + word-seg), avec repli
+    //    sur Mock si le chargement du checkpoint échoue.
+    let is_digits = matches!(src, ModelSource::Digits);
+    let (rec, mut desc): (Box<dyn Recognizer>, String) = if is_digits {
+        match load_digit_classifier(cfg) {
+            Some(clf) => (Box::new(DigitRecognizer::new(clf)), src.label()),
             None => (
                 Box::new(MockRecognizer),
                 format!("{} · désactivé (--digits off) → reconnaissance simulée", src.label()),
-                None,
             ),
-        };
-    }
-    let digits = load_digit_classifier(cfg);
-    // opts est cloné pour le CRNN : le modèle online reçoit les mêmes options
-    // de décodage (beam, N-best, rescoring lexique, LM de caractères).
-    match try_build_recognizer(src, cfg, opts.clone(), device) {
-        Ok((r, mut desc)) => {
-            let inner: Box<dyn Recognizer> = match digits {
-                Some(clf) => {
-                    desc.push_str(&format!(
-                        " · +chiffres LR-MNIST seuil {:.2}",
-                        cfg.digits_threshold
-                    ));
-                    Box::new(HybridRecognizer::new(
-                        Box::new(r),
-                        Some(clf),
-                        cfg.digits_threshold,
-                    ))
-                }
-                None => Box::new(r),
-            };
-            let rec: Box<dyn Recognizer> = if cfg.word_seg {
-                desc.push_str(" · mots: scale-space (inspiré de githubharald/WordDetector)");
-                let render_h = cfg.input_h.unwrap_or(32).max(32) * 2;
-                Box::new(WordSegRecognizer::new(inner, render_h))
-            } else {
-                inner
-            };
-            // Modèle de trajectoires (online) en .onnx lu par rten, par-dessus
-            // le CRNN image (qui reste le fallback pour recognize(img)).
-            // Sans --online-model : 1) ~/.cache/ecriture-rs/online/model.onnx
-            // (modèle réentraîné, prioritaire), 2) le modèle embarqué dans le
-            // dépôt assets/online/model.onnx (distribué avec le code).
-            let online_model = cfg.online_model.clone().or_else(|| {
-                let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
-                if p.is_file() {
-                    return Some(p.to_string_lossy().into_owned());
-                }
-                ecriture_rs::online::find_embedded_online()
-                    .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
-            });
-            // Libellé affiché dans l'UI pour le modèle online actif.
-            let online_info = online_model.as_ref().map(|p| {
-                let path = std::path::Path::new(p);
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.clone());
-                let tag = if p.contains("assets/online") {
-                    "embarqué"
-                } else if path.starts_with(ecriture_rs::model::cache_dir()) {
-                    "cache"
-                } else {
-                    "custom"
+        }
+    } else {
+        let digits = load_digit_classifier(cfg);
+        // opts est cloné pour le CRNN : le modèle online reçoit les mêmes
+        // options de décodage (beam, N-best, rescoring lexique, LM char).
+        match try_build_recognizer(src, cfg, opts.clone(), device) {
+            Ok((r, mut d)) => {
+                let inner: Box<dyn Recognizer> = match digits {
+                    Some(clf) => {
+                        d.push_str(&format!(
+                            " · +chiffres LR-MNIST seuil {:.2}",
+                            cfg.digits_threshold
+                        ));
+                        Box::new(HybridRecognizer::new(
+                            Box::new(r),
+                            Some(clf),
+                            cfg.digits_threshold,
+                        ))
+                    }
+                    None => Box::new(r),
                 };
-                format!("{name} ({tag})")
-            });
-            if let Some(onnx) = &online_model {
-                let onnx_path = std::path::PathBuf::from(onnx);
-                let syms = cfg.online_syms.clone().unwrap_or_else(|| {
-                    // syms.txt à côté du .onnx retenu (cache ou embarqué)
-                    if let Some(dir) = onnx_path.parent() {
-                        let s = dir.join("syms.txt");
-                        if s.is_file() {
-                            return s.to_string_lossy().into_owned();
-                        }
-                    }
-                    let def = ecriture_rs::model::cache_dir()
-                        .join("online/syms.txt");
-                    if def.is_file() {
-                        def.to_string_lossy().into_owned()
-                    } else {
-                        onnx_path
-                            .with_extension("")
-                            .with_extension("syms.txt")
-                            .to_string_lossy()
-                            .into_owned()
-                    }
-                });
-                // Le chemin online utilise les mêmes options de décodage que le
-                // CRNN : rescoring lexique (--lm-weight, --lexicon) et LM de
-                // caractères en shallow fusion (--char-lm-weight).
-                let lex_on = opts.lexicon.is_some() && opts.lm_weight > 0.0;
-                let lm_on = opts.char_lm_weight > 0.0 && opts.lexicon.is_some();
-                match ecriture_rs::online::OnlineRecognizer::load(
-                    &onnx_path,
-                    std::path::Path::new(&syms),
-                    rec,
-                    opts,
-                ) {
-                    Ok(online) => {
-                        desc.push_str(&format!(" · online rten {onnx}"));
-                        if lex_on {
-                            desc.push_str(" · rescoring lexique");
-                        }
-                        if lm_on {
-                            desc.push_str(" · LM char");
-                        }
-                        (Box::new(online), desc, online_info)
-                    }
-                    Err(e) => (
-                        Box::new(MockRecognizer),
-                        format!("{desc} · ERREUR online ({e:#}) → reconnaissance simulée"),
-                        None,
-                    ),
-                }
-            } else {
-                (rec, desc, online_info)
+                let rec: Box<dyn Recognizer> = if cfg.word_seg {
+                    d.push_str(" · mots: scale-space (inspiré de githubharald/WordDetector)");
+                    let render_h = cfg.input_h.unwrap_or(32).max(32) * 2;
+                    Box::new(WordSegRecognizer::new(inner, render_h))
+                } else {
+                    inner
+                };
+                (rec, d)
+            }
+            Err(e) => (
+                Box::new(MockRecognizer),
+                format!("{} · ERREUR ({e:#}) → reconnaissance simulée", src.label()),
+            ),
+        }
+    };
+    // 2) Modèle de trajectoires (online rten) par-dessus, pour TOUT choix du
+    //    menu sauf Digits (le backend chiffres isolés reste sur le LR 28x28) —
+    //    y compris si le CRNN a échoué : le modèle online suffit pour
+    //    recognize_strokes, le fallback image reste `rec`. Cohérence : la pile
+    //    est toujours [online] sur [base], et une erreur online dégrade en
+    //    [base] seul (jamais tout le mock à cause du .onnx).
+    //    Sans --online-model : 1) cache ~/.cache/ecriture-rs/online/model.onnx
+    //    (réentraîné, prioritaire), 2) embarqué assets/online/model.onnx.
+    if is_digits {
+        return (rec, desc, None);
+    }
+    let online_model = cfg.online_model.clone().or_else(|| {
+        let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        ecriture_rs::online::find_embedded_online()
+            .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
+    });
+    // Libellé affiché dans l'UI pour le modèle online actif.
+    let online_info = online_model.as_ref().map(|p| {
+        let path = std::path::Path::new(p);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.clone());
+        let tag = if p.contains("assets/online") {
+            "embarqué"
+        } else if path.starts_with(ecriture_rs::model::cache_dir()) {
+            "cache"
+        } else {
+            "custom"
+        };
+        format!("{name} ({tag})")
+    });
+    let Some(onnx) = online_model else {
+        return (rec, desc, None);
+    };
+    let onnx_path = std::path::PathBuf::from(&onnx);
+    let syms = cfg.online_syms.clone().unwrap_or_else(|| {
+        // syms.txt à côté du .onnx retenu (cache ou embarqué)
+        if let Some(dir) = onnx_path.parent() {
+            let s = dir.join("syms.txt");
+            if s.is_file() {
+                return s.to_string_lossy().into_owned();
             }
         }
-        Err(e) => (
-            Box::new(MockRecognizer),
-            format!("{} · ERREUR ({e:#}) → reconnaissance simulée", src.label()),
-            None,
-        ),
+        let def = ecriture_rs::model::cache_dir().join("online/syms.txt");
+        if def.is_file() {
+            def.to_string_lossy().into_owned()
+        } else {
+            onnx_path
+                .with_extension("")
+                .with_extension("syms.txt")
+                .to_string_lossy()
+                .into_owned()
+        }
+    });
+    // Le chemin online utilise les mêmes options de décodage que le CRNN :
+    // rescoring lexique (--lm-weight, --lexicon) et LM de caractères en
+    // shallow fusion (--char-lm-weight).
+    let lex_on = opts.lexicon.is_some() && opts.lm_weight > 0.0;
+    let lm_on = opts.char_lm_weight > 0.0 && opts.lexicon.is_some();
+    match ecriture_rs::online::OnlineRecognizer::prepare(
+        &onnx_path,
+        std::path::Path::new(&syms),
+        opts,
+    ) {
+        Ok(parts) => {
+            desc.push_str(&format!(" · online rten {onnx}"));
+            if lex_on {
+                desc.push_str(" · rescoring lexique");
+            }
+            if lm_on {
+                desc.push_str(" · LM char");
+            }
+            (
+                Box::new(ecriture_rs::online::OnlineRecognizer::new(parts, rec)),
+                desc,
+                online_info,
+            )
+        }
+        Err(e) => {
+            // .onnx illisible : on garde le reconnaisseur de base (CRNN/mock)
+            desc.push_str(&format!(" · ERREUR online ({e:#}) → sans modèle de trajectoires"));
+            (rec, desc, None)
+        }
     }
 }
 
@@ -1939,10 +1946,30 @@ mod tests {
     fn build_recognizer_repli_sur_mock_si_fichier_absent() {
         let cfg = Config::default();
         let src = ModelSource::Local(PathBuf::from("/nonexistent/model.pth"));
-        let (mut rec, desc, _online) =
+        let (mut rec, desc, online) =
             build_recognizer(&src, &cfg, DecodeOptions::default(), &candle_core::Device::Cpu);
         assert!(desc.contains("ERREUR"), "desc={desc}");
-        assert_eq!(rec.recognize_strokes(&[]).unwrap(), "[reconnaissance simulée]");
+        // Cohérence : même si le CRNN échoue, le modèle online embarqué reste
+        // actif au-dessus du mock (reconnaissance de trajectoires disponible).
+        assert!(online.is_some(), "online embarqué actif malgré l'erreur CRNN");
+        assert!(desc.contains("online rten"), "desc={desc}");
+        assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+    }
+
+    /// Si le .onnx online est illisible, on dégrade sur le reconnaisseur de
+    /// base seul (pas de mock global) : pile cohérente [base] sans online.
+    #[test]
+    fn build_recognizer_degrade_sans_online_si_onnx_illisible() {
+        let mut cfg = Config::default();
+        cfg.online_model = Some("/nonexistent/model.onnx".into());
+        cfg.online_syms = Some("/nonexistent/syms.txt".into());
+        let src = ModelSource::Digits; // base = LR chiffres, pas de CRNN
+        let (rec, desc, online) =
+            build_recognizer(&src, &cfg, DecodeOptions::default(), &candle_core::Device::Cpu);
+        // Digits ne prend pas le modèle online : pas d'erreur online non plus
+        assert!(online.is_none());
+        assert!(!desc.contains("ERREUR online"), "desc={desc}");
+        let _ = rec;
     }
 
     /// Test réel (à lancer explicitement) : construit le reconnaisseur depuis

@@ -69,7 +69,49 @@ pub struct OnlineRecognizer {
     last_feats: Vec<f32>,
 }
 
+/// Partie « modèle » d'un `OnlineRecognizer`, chargeable indépendamment du
+/// reconnaisseur image de fallback : si le .onnx est illisible, on peut garder
+/// le reconnaisseur de base sans modèle online (dégradation propre).
+pub struct OnlineParts {
+    model: rten::Model,
+    charset: Vec<char>,
+    blank_id: usize,
+    opts: DecodeOptions,
+}
+
 impl OnlineRecognizer {
+    /// Charge le `.onnx` + le charset `syms.txt` + construit le LM de caractères
+    /// depuis le lexique actif (comme le CRNN). N'absorbe PAS le fallback image.
+    pub fn prepare(
+        onnx_path: &Path,
+        syms_path: &Path,
+        mut opts: DecodeOptions,
+    ) -> Result<OnlineParts> {
+        let model = rten::Model::load_file(onnx_path)
+            .with_context(|| format!("chargement du modèle rten {}", onnx_path.display()))?;
+        let (charset, blank_id) = crate::pylaia::pylaia_charset(syms_path)?;
+        ensure_char_lm(&mut opts, &charset);
+        Ok(OnlineParts {
+            model,
+            charset,
+            blank_id,
+            opts,
+        })
+    }
+
+    /// Construit le reconnaisseur online à partir des `OnlineParts` + du
+    /// reconnaisseur image de fallback `inner`.
+    pub fn new(parts: OnlineParts, inner: Box<dyn Recognizer>) -> Self {
+        Self {
+            model: parts.model,
+            charset: parts.charset,
+            blank_id: parts.blank_id,
+            inner,
+            opts: parts.opts,
+            last_feats: Vec::new(),
+        }
+    }
+
     /// Charge un modèle `.onnx` (entrée `[1, T, F]` nommée ou non, sortie
     /// logits `[1, T, C]`) + son charset `syms.txt` (format PyLaIA,
     /// `<ctc>` = blank). `inner` sert de fallback image. `opts` = options de
@@ -79,20 +121,9 @@ impl OnlineRecognizer {
         onnx_path: &Path,
         syms_path: &Path,
         inner: Box<dyn Recognizer>,
-        mut opts: DecodeOptions,
+        opts: DecodeOptions,
     ) -> Result<Self> {
-        let model = rten::Model::load_file(onnx_path)
-            .with_context(|| format!("chargement du modèle rten {}", onnx_path.display()))?;
-        let (charset, blank_id) = crate::pylaia::pylaia_charset(syms_path)?;
-        ensure_char_lm(&mut opts, &charset);
-        Ok(Self {
-            model,
-            charset,
-            blank_id,
-            inner,
-            opts,
-            last_feats: Vec::new(),
-        })
+        Ok(Self::new(Self::prepare(onnx_path, syms_path, opts)?, inner))
     }
 
     /// Logits aplatis `[1, T_out, C]` + largeur `T_out` du modèle de trajectoires

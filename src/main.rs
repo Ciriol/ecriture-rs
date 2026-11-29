@@ -701,55 +701,85 @@ impl InkApp {
             .max_size(500.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Texte reconnu").strong().size(17.0));
-                    ui.label(
-                        egui::RichText::new(format!("modèle : {}", self.model_desc))
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                });
-                // Vérité terrain pour l'export InkML : pré-remplie avec le
-                // texte reconnu, corrigible à la main avant export.
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("vérité terrain :")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.export_label)
-                            .desired_width(ui.available_width() - 16.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                });
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.result.is_empty() && self.pending_text.is_empty() {
+                    // En mode debug, le panneau est splitté : 4/5 à gauche pour
+                    // la reconnaissance (texte + vérité terrain), 1/5 à droite
+                    // pour le cadre debug (ce qui est envoyé au modèle).
+                    let total_w = ui.available_width();
+                    let debug_w = if self.debug {
+                        (total_w / 5.0).max(140.0)
+                    } else {
+                        0.0
+                    };
+                    let sep = if self.debug { 8.0 } else { 0.0 };
+                    let text_w = (total_w - debug_w - sep).max(50.0);
+                    // 4/5 gauche : texte reconnu.
+                    ui.allocate_ui(egui::vec2(text_w, ui.available_height()), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Texte reconnu").strong().size(17.0));
                             ui.label(
-                                egui::RichText::new(
-                                    "(écrivez dans la zone centrale : le texte reconnu s'affiche ici)",
-                                )
-                                .monospace()
-                                .size(26.0)
-                                .color(egui::Color32::GRAY),
+                                egui::RichText::new(format!("modèle : {}", self.model_desc))
+                                    .small()
+                                    .color(egui::Color32::GRAY),
                             );
-                        } else {
-                            // Texte finalisé en noir, hypothèse de la fenêtre en cours en gris.
-                            ui.label(egui::RichText::new(&self.result).monospace().size(28.0));
-                            if !self.pending_text.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(&self.pending_text)
+                        });
+                        // Vérité terrain pour l'export InkML : pré-remplie avec le
+                        // texte reconnu, corrigible à la main avant export.
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("vérité terrain :")
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_label)
+                                    .desired_width(ui.available_width() - 16.0)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.result.is_empty() && self.pending_text.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "(écrivez dans la zone centrale : le texte reconnu s'affiche ici)",
+                                        )
                                         .monospace()
-                                        .size(24.0)
+                                        .size(26.0)
                                         .color(egui::Color32::GRAY),
-                                );
-                            }
+                                    );
+                                } else {
+                                    // Texte finalisé, hypothèse de la fenêtre en cours en gris.
+                                    ui.label(
+                                        egui::RichText::new(&self.result).monospace().size(28.0),
+                                    );
+                                    if !self.pending_text.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(&self.pending_text)
+                                                .monospace()
+                                                .size(24.0)
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
+                                }
+                            });
+                        if self.debug {
+                            ui.label(egui::RichText::new(&self.debug_info).monospace().small());
                         }
                     });
-                if self.debug {
-                    ui.label(egui::RichText::new(&self.debug_info).monospace().small());
-                }
+                    // 1/5 droite : cadre debug dans la fenêtre principale.
+                    if self.debug {
+                        ui.allocate_ui(egui::vec2(debug_w, ui.available_height()), |ui| {
+                            egui::Frame::window(ui.style()).show(ui, |ui| {
+                                draw_debug_view(
+                                    ui,
+                                    self.debug_feats.as_deref(),
+                                    self.debug_img.as_ref(),
+                                );
+                            });
+                        });
+                    }
+                });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -858,54 +888,69 @@ impl InkApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        // Mode debug : ce qui est envoyé au modèle, en haut à droite.
-        // - modèle online (rten) : la trajectoire rééchantillonnée, c.-à-d. les
-        //   points (px, py) des features [1, T, 8] (positions normalisées) ;
-        // - backend image : l'image rendue envoyée au CRNN (x4).
-        if self.debug && let Some(feats) = &self.debug_feats {
-            let f = ecriture_rs::ink::FEATURE_F;
-            let t = feats.len() / f;
-            egui::Window::new(format!("trajectoire modèle T={t} · entrée [1,{t},{f}]"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
-                .show(ui.ctx(), |ui| {
-                    let (rect, _resp) =
-                        ui.allocate_exact_size(egui::vec2(256.0, 256.0), egui::Sense::hover());
-                    let painter = ui.painter_at(rect);
-                    painter.rect_stroke(
-                        rect,
-                        0.0,
-                        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
-                        egui::StrokeKind::Inside,
-                    );
-                    // px, py ∈ [-1, 1] -> coordonnées du plot (y vers le haut)
-                    let pts: Vec<egui::Pos2> = feats
-                        .chunks_exact(f)
-                        .map(|c| {
-                            egui::pos2(
-                                rect.left() + (c[0] + 1.0) / 2.0 * rect.width(),
-                                rect.bottom() - (c[1] + 1.0) / 2.0 * rect.height(),
-                            )
-                        })
-                        .collect();
-                    if pts.len() >= 2 {
-                        painter.add(egui::Shape::line(
-                            pts,
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
-                        ));
-                    }
-                    ui.label(format!("{t} pas × {f} features (px,py,dx,dy,dt,p,cos,sin)"));
-                });
-        } else if self.debug && let Some(ci) = &self.debug_img {
-            let tex = ui
-                .ctx()
-                .load_texture("debug_input", ci.clone(), egui::TextureOptions::NEAREST);
-            let size = egui::vec2(ci.width() as f32 * 4.0, ci.height() as f32 * 4.0);
-            egui::Window::new(format!("image modèle {}x{}", ci.width(), ci.height()))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
-                .show(ui.ctx(), |ui| {
-                    ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
-                });
+    }
+}
+
+/// Contenu du cadre debug (1/5 en bas à droite du panneau résultat) : ce qui
+/// est envoyé au modèle — la trajectoire rééchantillonnée (points px,py des
+/// features `[1, T, 8]`, positions normalisées) pour un modèle online rten,
+/// l'image rendue pour un backend image (CRNN / chiffres isolés).
+fn draw_debug_view(ui: &mut egui::Ui, feats: Option<&[f32]>, img: Option<&egui::ColorImage>) {
+    let f = ecriture_rs::ink::FEATURE_F;
+    if let Some(feats) = feats {
+        let t = feats.len() / f;
+        ui.label(
+            egui::RichText::new(format!("debug : trajectoire T={t} · entrée [1,{t},{f}]"))
+                .small()
+                .monospace(),
+        );
+        let avail = ui.available_size();
+        let side = avail.x.min(avail.y).max(40.0);
+        let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        // px, py ∈ [-1, 1] -> coordonnées du plot (y vers le haut)
+        let pts: Vec<egui::Pos2> = feats
+            .chunks_exact(f)
+            .map(|c| {
+                egui::pos2(
+                    rect.left() + (c[0] + 1.0) / 2.0 * rect.width(),
+                    rect.bottom() - (c[1] + 1.0) / 2.0 * rect.height(),
+                )
+            })
+            .collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new(1.5, ui.visuals().strong_text_color()),
+            ));
         }
+        ui.label(
+            egui::RichText::new(format!("{t} pas × {f} features (px,py,dx,dy,dt,p,cos,sin)"))
+                .small(),
+        );
+    } else if let Some(ci) = img {
+        ui.label(
+            egui::RichText::new(format!("debug : image modèle {}x{}", ci.width(), ci.height()))
+                .small()
+                .monospace(),
+        );
+        let tex = ui
+            .ctx()
+            .load_texture("debug_input", ci.clone(), egui::TextureOptions::NEAREST);
+        let avail = ui.available_size();
+        ui.add(egui::Image::new(&tex).max_size(avail));
+    } else {
+        ui.label(
+            egui::RichText::new("debug : tracez d'abord — ce que le modèle recevra s'affiche ici")
+                .small()
+                .color(egui::Color32::GRAY),
+        );
     }
 }
 

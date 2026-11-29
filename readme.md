@@ -300,9 +300,11 @@ reste prioritaire sur la version embarquée.
 ## Roadmap
 
 - **Modèle de trajectoires (online)** : **fait** — base créée (MathWriting+ 46k + UJIpenChars2 11,6k glyphes + IAM-OnDB filtré lexique FR : 2 lignes = 57 642 échantillons, voir section « Base online » ; IAM est un corpus anglais, supprimé pour rester cohérent avec le rescoring N-best par le lexique français), petit transformer `[1, T, 8]` + CTC entraîné hors ligne et inféré en pur Rust via **rten** (`src/online.rs`, modèle embarqué `assets/online/`). Modèle v4 entraîné (25 epochs, 45k éch., encodeur avec sous-échantillonnage
-temporel ×4) : **val CER 0.30** ; test aléatoire 2000 éch. : IAM 0.73,
-MathWriting 0.69, UJIpenChars 2.0 (glyphes isolés, pénalisés par le T/4 —
-sert surtout d'augmentation). Latence rten mesurée : **~2 ms à T=800**
+temporel ×4) : **val CER 0.30**. **v5 réentraîné (29/11/2026) sur la base filtrée
+française** (IAM-OnDB supprimé, 57 642 éch., 25 epochs × 45k, ~19 min en CPU
+16 threads sur admin-dev, log /tmp/datasets/train5.log) : **val CER 0.2705**
+(epoch 23), TEST CER 0.4445 — embarqué dans `assets/online/` à la place de v4.
+Latence rten mesurée : **~2 ms à T=800**
 (sortie T/4), ~0.6 ms sur un glyphe isolé — quasi temps réel OK. Le modèle est
 auto-détecté dans `~/.cache/ecriture-rs/online/` et branché sur
 `recognize_strokes`. Export InkML perso fait (bouton *Exporter InkML*) pour

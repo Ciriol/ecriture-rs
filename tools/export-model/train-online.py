@@ -25,12 +25,25 @@ BASE = os.path.join(CACHE, "datasets", "online-base.parquet")
 OUT = os.path.join(CACHE, "online")
 
 
+def t_out(T):
+    """Longueur de sortie temporelle après les 2 conv stride-2 (k=3, p=1)."""
+    T = (T - 1) // 2 + 1
+    return (T - 1) // 2 + 1
+
+
 class TinyTransformer(nn.Module):
-    """Linear(8->D) + pos. emb. + N couches transformer (pre-norm) + Linear(D->C)."""
+    """2x Conv1d stride-2 (T -> T/4) + pos. emb. + N couches transformer
+    (pre-norm) + Linear(D->C). Le sous-échantillonnage temporel est essentiel
+    pour le CTC sur les longues lignes (ratio T/label)."""
 
     def __init__(self, f_in, d, layers, heads, ff, n_classes, max_t=2048, dropout=0.1):
         super().__init__()
-        self.inp = nn.Linear(f_in, d)
+        self.down = nn.Sequential(
+            nn.Conv1d(f_in, d, 3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv1d(d, d, 3, stride=2, padding=1),
+            nn.GELU(),
+        )
         self.pos = nn.Embedding(max_t, d)
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d, nhead=heads, dim_feedforward=ff,
@@ -40,11 +53,13 @@ class TinyTransformer(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.out = nn.Linear(d, n_classes)
 
-    def forward(self, x):  # x: [B, T, 8]
+    def forward(self, x):  # x: [B, T, 8] -> logits [B, T/4, C]
         B, T, _ = x.shape
-        h = self.inp(x) + self.pos.weight[:T].unsqueeze(0)
+        h = self.down(x.transpose(1, 2)).transpose(1, 2)  # [B, T/4, d]
+        T2 = h.shape[1]
+        h = h + self.pos.weight[:T2].unsqueeze(0)
         h = self.enc(h)
-        return self.out(self.norm(h))  # [B, T, C] logits
+        return self.out(self.norm(h))  # [B, T/4, C] logits
 
 
 def greedy_ctc(logits, blank=0):
@@ -88,7 +103,7 @@ def main():
 
     if args.export_only:
         sd = torch.load(os.path.join(args.out, "model.pth"), map_location="cpu", weights_only=True)
-        d = sd["inp.weight"].shape[0]
+        d = sd["down.0.weight"].shape[0]
         layers = sum(1 for k in sd if k.startswith("enc.layers.") and k.endswith("self_attn.in_proj_weight"))
         ff = sd["enc.layers.0.linear1.weight"].shape[0]
         n_classes = sd["out.weight"].shape[0]
@@ -170,7 +185,7 @@ def main():
         Tm = max(len(x) for x in xs)
         B = len(xs)
         x = torch.zeros(B, Tm, 8)
-        ilens = torch.tensor([len(v) for v in xs], dtype=torch.long)
+        ilens = torch.tensor([t_out(len(v)) for v in xs], dtype=torch.long)
         for i, v in enumerate(xs):
             x[i, : len(v)] = torch.from_numpy(v)
         tlens = torch.tensor([len(v) for v in ys], dtype=torch.long)

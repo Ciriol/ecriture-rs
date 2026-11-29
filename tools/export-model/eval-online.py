@@ -56,7 +56,7 @@ def main():
 
     sd = torch.load(args.model, map_location="cpu", weights_only=True)
     # infère l'arch depuis les poids
-    d = sd["inp.weight"].shape[0]
+    d = sd["down.0.weight"].shape[0]
     layers = sum(1 for k in sd if k.startswith("enc.layers.") and k.endswith("self_attn.in_proj_weight"))
     heads = 4
     ff = sd["enc.layers.0.linear1.weight"].shape[0]
@@ -70,7 +70,10 @@ def main():
     model.eval()
 
     t = pq.read_table(args.base)
-    idx = [i for i, s in enumerate(t.column("split").to_pylist()) if s == "test"][: args.limit]
+    all_test = [i for i, s in enumerate(t.column("split").to_pylist()) if s == "test"]
+    rng = np.random.default_rng(0)
+    rng.shuffle(all_test)
+    idx = all_test[: args.limit]
     X = [np.array(t.column("feats")[i].as_py(), dtype=np.float32).reshape(t.column("T")[i].as_py(), 8)
          for i in idx]
     c2i = {}
@@ -87,7 +90,7 @@ def main():
             xs, ys = X[b0 : b0 + args.batch], Y[b0 : b0 + args.batch]
             Tm = max(len(x) for x in xs)
             x = torch.zeros(len(xs), Tm, 8)
-            ilens = torch.tensor([len(v) for v in xs])
+            ilens = torch.tensor([mod.t_out(len(v)) for v in xs])
             for i, v in enumerate(xs):
                 x[i, : len(v)] = torch.from_numpy(v)
             t0 = time.time()
@@ -107,7 +110,7 @@ def main():
             xs, ys = X[b0 : b0 + args.batch], Y[b0 : b0 + args.batch]
             Tm = max(len(x) for x in xs)
             x = torch.zeros(len(xs), Tm, 8)
-            ilens = torch.tensor([len(v) for v in xs])
+            ilens = torch.tensor([mod.t_out(len(v)) for v in xs])
             for i, v in enumerate(xs):
                 x[i, : len(v)] = torch.from_numpy(v)
             lp = F.log_softmax(model(x), dim=-1)

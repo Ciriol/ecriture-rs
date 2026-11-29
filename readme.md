@@ -264,13 +264,16 @@ jamais au runtime) puis inférence 100 % Rust via **rten** :
 ```bash
 # 1) télécharger les bases de tracés online dans ~/.cache/ecriture-rs/datasets/
 tools/export-model/fetch-online-datasets.sh
-#    - IAM-OnDB (EN) : sous-ensemble lineStrokes de github.com/kmr-rohit/LstmOnlineHTR
-#      (~14k lignes XML + labels.mlf) ; la base officielle est derrière formulaire
+#    - IAM-OnDB (EN) : plus téléchargé par défaut (FETCH_IAM=1 pour forcer) —
+#      prepare-online-base.py ne garde que les lignes 100 % françaises, et le
+#      corpus IAM est anglais (2 lignes sur 12 179 passent le filtre)
 #    - MathWriting+ (FR, InkML) : Zenodo 15091575 (~1.1 Go, 250k expressions)
 #    - IRONOFF : zip officiel a2ia.com mort (409), aucun miroir libre trouvé —
 #      MathWriting+ couvre le français online ; déposer IRONOFF/ dans datasets/ si
 #      on récupère le zip un jour
 # 2) base unifiée (features [T,8] identiques à src/ink.rs) -> online-base.parquet
+#    IAM-OnDB y est filtré « 100 % français » (lexique FR + anti-stopwords anglais
+#    + rang cœur) : le corpus IAM étant anglais, quasi tout est supprimé
 tools/export-model/.venv/bin/python tools/export-model/prepare-online-base.py
 # 3) entraînement petit transformer [1,T,8] + CTC -> ONNX (T dynamique) + syms.txt
 tools/export-model/.venv/bin/python tools/export-model/train-online.py --epochs 30
@@ -296,7 +299,7 @@ reste prioritaire sur la version embarquée.
 
 ## Roadmap
 
-- **Modèle de trajectoires (online)** : **fait** — base créée (IAM-OnDB 12k lignes + MathWriting+ 46k + UJIpenChars2 11,6k glyphes = 69 819 échantillons, voir section « Base online »), petit transformer `[1, T, 8]` + CTC entraîné hors ligne et inféré en pur Rust via **rten** (`src/online.rs`, auto-détecté dans `~/.cache/ecriture-rs/online/`). Modèle v4 entraîné (25 epochs, 45k éch., encodeur avec sous-échantillonnage
+- **Modèle de trajectoires (online)** : **fait** — base créée (MathWriting+ 46k + UJIpenChars2 11,6k glyphes + IAM-OnDB filtré lexique FR : 2 lignes = 57 642 échantillons, voir section « Base online » ; IAM est un corpus anglais, supprimé pour rester cohérent avec le rescoring N-best par le lexique français), petit transformer `[1, T, 8]` + CTC entraîné hors ligne et inféré en pur Rust via **rten** (`src/online.rs`, modèle embarqué `assets/online/`). Modèle v4 entraîné (25 epochs, 45k éch., encodeur avec sous-échantillonnage
 temporel ×4) : **val CER 0.30** ; test aléatoire 2000 éch. : IAM 0.73,
 MathWriting 0.69, UJIpenChars 2.0 (glyphes isolés, pénalisés par le T/4 —
 sert surtout d'augmentation). Latence rten mesurée : **~2 ms à T=800**

@@ -4,9 +4,14 @@
 ~/.cache/ecriture-rs/datasets/ (voir fetch-online-datasets.sh) :
 
   - iamondb/   : IAM-OnDB (subset LstmOnlineHTR, XML WhiteboardCaptureSession
-                 + labels.mlf HTK char-level)
+                 + labels.mlf HTK char-level) — FILTRÉ : seules les lignes dont
+                 tous les mots sont dans le lexique FR (assets/lexique-fr.txt)
+                 sont gardées (IAM est anglais : quasi tout est supprimé, car un
+                 modèle entraîné sur de l'anglais entre en conflit avec le
+                 rescoring N-best par le lexique français au décodage)
   - mathwriting/: MathWriting+ (Zenodo 15091575, InkML X/Y/T + label LaTeX),
                  lu directement depuis le zip (Train/Val/Test human)
+  - ujipenchars2.txt : UJIpenChars2 (glyphes isolés UNipen)
 
 Sortie : ~/.cache/ecriture-rs/datasets/online-base.parquet
   colonnes : id, source, split, text, T, feats (float32 plat, T*8)
@@ -16,6 +21,7 @@ resample_n_points, t_per_stroke=8) : même normalisation bbox, mêmes dt/directi
 import os
 import re
 import sys
+import unicodedata
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -27,6 +33,71 @@ CACHE = os.environ.get("ECRITURE_CACHE", os.path.expanduser("~/.cache/ecriture-r
 DS = os.path.join(CACHE, "datasets")
 OUT = os.path.join(DS, "online-base.parquet")
 T_PER_STROKE = 8  # == online::T_PER_STROKE
+
+# Lexique FR embarqué dans le dépôt (assets/lexique-fr.txt), pour filtrer IAM-OnDB.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LEXIQUE_FR = os.environ.get("LEXIQUE_FR", os.path.join(REPO_ROOT, "assets", "lexique-fr.txt"))
+
+
+# ---------------------------------------------------------------- lexique FR
+def normalize_word(w):
+    """minuscule + sans accents (pour comparer IAM labels et lexique FR)."""
+    w = unicodedata.normalize("NFD", w.lower())
+    return "".join(c for c in w if not unicodedata.combining(c))
+
+
+def load_french_lexicon(path=LEXIQUE_FR):
+    """Lexique FR -> (set des mots normalisés, {mot: rang}). Le fichier est trié
+    par fréquence décroissante dans le corpus source : le rang sert de proxy de
+    « mot français cœur » (le corpus web étant mixte FR/EN, les mots anglais
+    fréquents y figurent aussi, mais en queue de liste)."""
+    words = set()
+    ranks = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for i, line in enumerate(f, 1):
+            w = normalize_word(line.strip())
+            if w:
+                words.add(w)
+                ranks.setdefault(w, i)
+    print(f"lexique FR: {len(words)} mots ({path})")
+    return words, ranks
+
+
+# Stopwords anglais les plus fréquents : le lexique FR embarqué (corpus web mixte)
+# en contient aussi ("the", "of", "and"...), donc l'appartenance seule ne suffit
+# pas à dire qu'un label IAM est français.
+EN_STOPWORDS = frozenset("""
+the of and a to in is you that it he was for on are with as his they i at be this
+have from or one had by word but not what all were we when your can said there use
+an each which she do how their if will up other about out many then them these so
+some her would make like into him has two more very after first most over such take
+than been call its who now people may shall should must upon among while here where
+why whom whose am being does did could ought me him her us them my your its our
+their mine yours hers ours theirs no yes just only also even still yet already
+always never often sometimes usually rarely seldom not
+""".split())
+
+# Une ligne IAM n'est gardée que si son rang moyen dans le lexique FR est dans le
+# vocabulaire cœur (test empirique : ~2 lignes sur 12 179 passent, le reste du
+# corpus IAM étant anglais — c'est l'effet voulu : supprimer IAM-OnDB).
+FRENCH_MEAN_RANK = 2000
+
+_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)  # tokens alphabétiques
+
+
+def is_french_label(text, lexicon, ranks):
+    """True si le label ne contient que des mots français : tous les tokens
+    alphabétiques sont dans le lexique FR, aucun n'est un stopword anglais, et le
+    rang moyen est <= FRENCH_MEAN_RANK (vocabulaire cœur français)."""
+    words = [normalize_word(w) for w in _WORD_RE.findall(text)]
+    if not words:
+        return False
+    rs = []
+    for w in words:
+        if w not in lexicon or w in EN_STOPWORDS:
+            return False
+        rs.append(ranks[w])
+    return sum(rs) / len(rs) <= FRENCH_MEAN_RANK
 
 
 # ---------------------------------------------------------------- features
@@ -106,11 +177,20 @@ def parse_mlf(path):
     return labels
 
 
-def load_iamondb(root):
-    labels = parse_mlf(os.path.join(root, "labels.mlf"))
+def load_iamondb(root, french_lexicon=None):
+    """IAM-OnDB -> [(id, texte, strokes)]. Si `french_lexicon` = (mots, rangs) est
+    fourni, ne garde que les lignes 100 % françaises (voir is_french_label) :
+    IAM est un corpus anglais, et un modèle entraîné sur de l'anglais entre en
+    conflit avec le rescoring N-best par le lexique FR au décodage CTC."""
+    mlf = os.path.join(root, "labels.mlf")
     ls = os.path.join(root, "lineStrokes")
+    if not os.path.isdir(ls):
+        print("IAM-OnDB: absent (non téléchargé) — ignoré")
+        return []
+    labels = parse_mlf(mlf)
     out = []
     n_missing = 0
+    n_dropped = 0
     for dirpath, _dirs, files in os.walk(ls):
         for fn in files:
             if not fn.endswith(".xml"):
@@ -118,6 +198,10 @@ def load_iamondb(root):
             base = fn[:-4]
             if base not in labels:
                 n_missing += 1
+                continue
+            text = labels[base]
+            if french_lexicon is not None and not is_french_label(text, *french_lexicon):
+                n_dropped += 1
                 continue
             try:
                 tree = ET.parse(os.path.join(dirpath, fn))
@@ -133,8 +217,10 @@ def load_iamondb(root):
                     strokes.append(np.array(pts, dtype=np.float64))
             if not strokes:
                 continue
-            out.append((f"iamondb/{base}", labels[base], strokes))
-    print(f"IAM-OnDB: {len(out)} lignes avec label ({n_missing} sans label ignorées)")
+            out.append((f"iamondb/{base}", text, strokes))
+    print(f"IAM-OnDB: {len(out)} lignes gardées"
+          + (f" ({n_dropped} supprimées : label non 100 % français)" if french_lexicon is not None else "")
+          + f" ({n_missing} sans label ignorées)")
     return out
 
 
@@ -235,7 +321,11 @@ def load_ujipenchars(path, rng, max_per_char=None):
 def main():
     rng = np.random.default_rng(42)
     samples = []
-    iam = load_iamondb(os.path.join(DS, "iamondb"))
+    # Filtre lexique FR sur IAM-OnDB (voir docstring) : on ne garde que les
+    # séquences 100 % françaises (tous les mots dans le lexique FR, aucun
+    # stopword anglais, rang moyen dans le vocabulaire cœur).
+    french_lex = load_french_lexicon() if os.path.isdir(os.path.join(DS, "iamondb")) else None
+    iam = load_iamondb(os.path.join(DS, "iamondb"), french_lex)
     mw_zip = os.path.join(DS, "mathwriting.zip")
     if os.path.exists(mw_zip):
         samples += load_mathwriting(mw_zip, "Train", 40000, rng)

@@ -213,13 +213,14 @@ lexique** (`--lm-weight`, lexique français embarqué par défaut). Benchmarks r
 (tests `#[ignore]`) :
 - IAM (`Teklia/IAM-line` test, 100 lignes, beam 16 + LM char 0.4 + lexique) :
   CER corpus **0.145** ligne / 0.185 word-seg (modèle Sachin annoncé à 0.126)
-- RIMES (`Teklia/RIMES-2011-line` test, 100 premières lignes, PyLaIA FR) :
-  CER corpus **0.060** beam 16 seul, **0.053** avec LM char 0.4 + lexique FR
-  poids 2 (WER 0.23 → 0.19, 35/100 lignes exactes) — référence torch glouton
-  sur les mêmes images : 0.0595 ; le modèle annonce 4.53 % sur les 778 lignes
-  du test. Le mode word-seg reste moins bon sur les scans (CER 0.24) à cause
-  d'une sous-segmentation (6.7 mots détectés vs 7.4 attendus) : il est pensé
-  pour les strokes rendus par l'app, pas les scans.
+- RIMES (`Teklia/RIMES-2011-line` test complet, 778 lignes, PyLaIA FR, GPU T600) :
+  CER corpus **0.091** beam 16 seul / **0.082** avec LM char 0.4 + lexique FR
+  poids 2 (WER 0.32 → 0.27, 216/778 lignes exactes) ; le modèle annonce 4.53 %
+  CER / 15.06 % WER sans LM (3.47 % avec son propre LM 6-gram). Sur les 100
+  premières lignes : 0.060 / 0.053 (référence torch glouton : 0.0595).
+  Le mode word-seg reste moins bon sur les scans (CER 0.30) à cause d'une
+  sous-segmentation (6.5 mots détectés vs 7.2 attendus) : il est pensé pour les
+  strokes rendus par l'app, pas les scans.
   (avant correction du poolsize CNN PyLaIA [(2,2),(2,2),(0,0),(2,1)], le CER
   était ~0.45 : la largeur était pooled deux fois trop, les lignes longues
   s'effondraient)

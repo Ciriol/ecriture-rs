@@ -249,13 +249,13 @@ impl Pilot {
         );
         let keys = AttributeSet::from_iter([KeyCode::BTN_LEFT]);
         let dev = VirtualDevice::builder()?
-            .name("vibe-pilot-amouse")
+            .name("ecriture-pilot-amouse")
             .input_id(InputId::new(BusType::BUS_USB, 0x16c0, 0x05df, 3))
             .with_absolute_axis(&abs_x)?
             .with_absolute_axis(&abs_y)?
             .with_keys(&keys)?
             .build()?;
-        eprintln!("uinput-pilot: souris absolue 'vibe-pilot-amouse' créée");
+        eprintln!("uinput-pilot: souris absolue 'ecriture-pilot-amouse' créée");
         self.amouse = Some(dev);
         Ok(())
     }
@@ -269,12 +269,12 @@ impl Pilot {
         ]);
         let rels = AttributeSet::from_iter([RelativeAxisCode::REL_X, RelativeAxisCode::REL_Y]);
         let dev = VirtualDevice::builder()?
-            .name("vibe-pilot-mouse")
+            .name("ecriture-pilot-mouse")
             .input_id(InputId::new(BusType::BUS_USB, 0x16c0, 0x05df, 1))
             .with_keys(&keys)?
             .with_relative_axes(&rels)?
             .build()?;
-        eprintln!("uinput-pilot: souris virtuelle 'vibe-pilot-mouse' créée");
+        eprintln!("uinput-pilot: souris virtuelle 'ecriture-pilot-mouse' créée");
         self.mouse = Some(dev);
         Ok(())
     }
@@ -298,14 +298,14 @@ impl Pilot {
         );
         let keys = AttributeSet::from_iter([KeyCode::BTN_TOUCH, KeyCode::BTN_TOOL_PEN]);
         let dev = VirtualDevice::builder()?
-            .name("vibe-pilot-pen")
+            .name("ecriture-pilot-pen")
             .input_id(InputId::new(BusType::BUS_USB, 0x16c0, 0x05df, 2))
             .with_absolute_axis(&abs_x)?
             .with_absolute_axis(&abs_y)?
             .with_absolute_axis(&abs_p)?
             .with_keys(&keys)?
             .build()?;
-        eprintln!("uinput-pilot: stylet virtuel 'vibe-pilot-pen' créé");
+        eprintln!("uinput-pilot: stylet virtuel 'ecriture-pilot-pen' créé");
         self.pen = Some(dev);
         Ok(())
     }

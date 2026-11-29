@@ -156,31 +156,20 @@ ecriture-rs/
 
 ## Organisation multi-machines (dev ↔ yogarch)
 
-Deux machines, deux rôles, sessions archivées ensemble dans l'arbre `vibe` :
+Deux machines, deux rôles :
 
-| Machine | Rôle | Sessions |
-|---|---|---|
-| poste de dev (32 Go RAM) | modèles de reconnaissance, conversions de poids, entraînements, tests de parité gourmands (`cargo test --release -- --ignored`) | branche `vibe-reconnaissance` |
-| **yogarch** (`192.168.1.34`, plateforme cible, ~8 Go RAM) | interface (fenêtre, tablette evdev, souris/hover), tests directs sur la cible via `uinput-pilot` + record/replay | branche `vibe-interface` |
+| Machine | Rôle |
+|---|---|
+| poste de dev (32 Go RAM) | modèles de reconnaissance, conversions de poids, entraînements, tests de parité gourmands (`cargo test --release -- --ignored`) |
+| **yogarch** (`192.168.1.34`, plateforme cible, ~8 Go RAM) | interface (fenêtre, tablette evdev, souris/hover), tests directs sur la cible via `uinput-pilot` + record/replay |
 
-- Le hook `session_end` archive chaque session dans sa branche par catégorie
-  (mots-clés du titre) ; `git fetch vibe-archive` ramène les sessions de
-  l'autre machine, le rebuild les fusionne par date dans `vibe` /
-  `vibe-interface` / `vibe-reconnaissance` — poussées vers le dépôt **privé**
-  `Ciriol/vibe-sessions` (remote `vibe-archive`, `git config
-  vibe.archiveRemote`), jamais vers le dépôt public `origin`.
 - SSH vers yogarch : alias `yogarch` (`~/.ssh/config`) + clé
   `~/.ssh/id_perso_yogarch` (ed25519, générée sur yogarch puis privée
-  rapatriée ici, 600 ; la privée a été supprimée de yogarch). Repli mot de
-  passe via askpass lisant `~/.vibe/archive-scrub-local.txt` (chmod 600,
-  hors dépôt, masqué dans l'archive vibe) — voir `archive-vibe-sessions`.
+  rapatriée ici, 600 ; la privée a été supprimée de yogarch).
 - Pour lancer une tâche lourde sur yogarch : `ssh ciriol@192.168.1.34 'cd
   ~/Projets/ecriture-rs && cargo test --release -- --ignored bench_iam'`.
 - Pilotage sans confirmation : wrappers `yog '<cmd>'` et `yog-scp <src> <dst>`
-  dans `~/.local/bin` (clé `id_perso_yogarch`, repli askpass), préfixes
-  auto-approuvés dans `~/.vibe/config.toml` `[tools.bash] allowlist`
-  (`yog`, `yog-scp`, `ssh yogarch`, `scp yogarch:`) — s'applique après
-  `/reload` ou à la prochaine session.
+  dans `~/.local/bin` (clé `id_perso_yogarch`, repli askpass).
 
 ## Tests
 
@@ -279,28 +268,6 @@ cargo run --release --bin uinput-pilot -- -
 Combiner les deux : lancer l'app avec `--record-input`, injecter un scénario
 avec `uinput-pilot`, puis rejouer le JSONL — le bug est figé et rejouable à
 l'identique (couvert par les tests `record_puis_replay_*`).
-
-## Archiver les sessions Vibe (arbre `vibe`, dépôt privé, sans code)
-
-Le hook `session_end` (`.vibe/hooks.toml`, skill
-`.agents/skills/archive-vibe-sessions`) archive les sessions journalisées
-localement (`~/.vibe/logs/session/unified/<id>/`) dans l'arbre `vibe` — tronc
-général `vibe` + branches `vibe-interface` / `vibe-reconnaissance`, un commit
-par session, ordonné par `start_time`, secrets masqués — puis pousse
-(`--force-with-lease`) vers le dépôt **privé** `Ciriol/vibe-sessions` via le
-remote `vibe-archive`. **Aucun fichier du projet n'y est poussé** (vérifié :
-`git ls-tree -r <branche> | grep -v '^sessions/'` → vide). Chaque session :
-`sessions/<slug>/{RESUME.md, journal.jsonl, meta.json, records/}` + index
-global `sessions/{README.md,index.json}`. Le worktree courant n'est jamais
-modifié (plumbing git sur index temporaire). Export manuel vers un dossier
-temporaire (jamais `--branch`, réservé au passé) :
-
-```bash
-cargo run --bin session-export -- --list                      # sessions trouvées
-cargo run --bin session-export -- --export <id> --out /tmp/vibe-sessions-export
-python3 .agents/skills/archive-vibe-sessions/rebase_vibe_sessions.py /tmp/vibe-sessions-export
-git push --force-with-lease vibe-archive vibe vibe-interface vibe-reconnaissance
-```
 
 ## Base online et modèle de trajectoires (rten)
 

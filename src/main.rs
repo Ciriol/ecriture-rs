@@ -642,7 +642,14 @@ impl InkApp {
                     let selected = if self.model_loading {
                         "chargement…".to_string()
                     } else {
-                        self.model_sources[self.model_index].label()
+                        // Le nom du menu reflète la pile réelle : le modèle online
+                        // rten fait la reconnaissance, l'entrée CRNN n'est que le
+                        // repli image (« image · … »).
+                        let base = self.model_sources[self.model_index].menu_label();
+                        match &self.online_model {
+                            Some(_) => format!("online rten + {base}"),
+                            None => base,
+                        }
                     };
                     let mut new_index = self.model_index;
                     egui::ComboBox::from_id_salt("model_choice")
@@ -650,7 +657,7 @@ impl InkApp {
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for (i, s) in self.model_sources.iter().enumerate() {
-                                ui.selectable_value(&mut new_index, i, s.label());
+                                ui.selectable_value(&mut new_index, i, s.menu_label());
                             }
                         });
                     if !self.model_loading && new_index != self.model_index {
@@ -1232,6 +1239,16 @@ impl ModelSource {
             }
             ModelSource::Url(u) => format!("poids distants {u} · PyLaIA · français"),
             ModelSource::Digits => "chiffres isolés 0-9 · LR softmax MNIST (embarqué)".to_string(),
+        }
+    }
+
+    /// Libellé affiché dans le menu déroulant de l'UI : les entrées CRNN sont
+    /// des modèles IMAGE, utilisés comme repli derrière le modèle de trajectoires
+    /// (online rten) qui fait la reconnaissance de strokes.
+    fn menu_label(&self) -> String {
+        match self {
+            ModelSource::Digits => self.label(),
+            _ => format!("image · {}", self.label()),
         }
     }
 }

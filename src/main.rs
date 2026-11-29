@@ -1331,17 +1331,30 @@ fn build_recognizer(
             };
             // Modèle de trajectoires (online) en .onnx lu par rten, par-dessus
             // le CRNN image (qui reste le fallback pour recognize(img)).
-            // Sans --online-model, on cherche ~/.cache/ecriture-rs/online/model.onnx.
+            // Sans --online-model : 1) ~/.cache/ecriture-rs/online/model.onnx
+            // (modèle réentraîné, prioritaire), 2) le modèle embarqué dans le
+            // dépôt assets/online/model.onnx (distribué avec le code).
             let online_model = cfg.online_model.clone().or_else(|| {
                 let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
-                p.exists().then(|| p.to_string_lossy().into_owned())
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+                ecriture_rs::online::find_embedded_online()
+                    .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
             });
             if let Some(onnx) = &online_model {
                 let onnx_path = std::path::PathBuf::from(onnx);
                 let syms = cfg.online_syms.clone().unwrap_or_else(|| {
+                    // syms.txt à côté du .onnx retenu (cache ou embarqué)
+                    if let Some(dir) = onnx_path.parent() {
+                        let s = dir.join("syms.txt");
+                        if s.is_file() {
+                            return s.to_string_lossy().into_owned();
+                        }
+                    }
                     let def = ecriture_rs::model::cache_dir()
                         .join("online/syms.txt");
-                    if def.exists() {
+                    if def.is_file() {
                         def.to_string_lossy().into_owned()
                     } else {
                         onnx_path
@@ -1394,6 +1407,8 @@ fn usage_exit() -> ! {
          \x20         joint par des espaces ; repli ligne entière si 1 seul mot.\n\
          --online-model MODELE.onnx [--online-syms syms.txt] : modèle de\n\
          \x20         trajectoires (online) lu par rten (pur Rust) pour recognize_strokes ;\n\
+         \x20         sans option : ~/.cache/ecriture-rs/online/model.onnx (réentraîné,\n\
+         \x20         prioritaire) puis assets/online/model.onnx embarqué dans le dépôt ;\n\
          \x20         syms.txt par défaut à côté du .onnx ; l'image reste sur le CRNN.\n\
          --digits auto|off|PATH : classifieur de chiffres isolés (LR softmax MNIST,\n\
          \x20         poids embarqués assets/digits-lr.f32) ; un glyphe isolé dont la\n\

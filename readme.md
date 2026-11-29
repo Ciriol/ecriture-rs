@@ -61,7 +61,7 @@ montants, numéros) que le CRNN peut confondre (1/l, 0/O, 5/S) : accuracy
 cargo run --release
 ```
 
-Le modèle est téléchargé au premier lancement (cache Hugging Face). Sans modèle, l'app démarre avec un reconnaisseur simulé.
+Le modèle CRNN image est téléchargé au premier lancement (cache Hugging Face). Sans modèle CRNN, l'app démarre avec un reconnaisseur simulé. Le **modèle de trajectoires online (v4) est embarqué dans le dépôt** (`assets/online/`) : aucun téléchargement ni réentraînement n'est nécessaire pour `recognize_strokes`.
 
 ## Utilisation
 
@@ -120,7 +120,11 @@ ecriture-rs/
 ├── assets/
 │   ├── lexique-fr.txt      lexique français embarqué (~49k mots, fréquences corpus)
 │   ├── digits-lr.f32       poids LR softmax MNIST embarqués (10x784 + 10 f32 LE, 31400 o)
-│   └── mnist-samples.bin   100 échantillons test MNIST embarqués (u32 count + label/784 px)
+│   ├── mnist-samples.bin   100 échantillons test MNIST embarqués (u32 count + label/784 px)
+│   └── online/
+│       ├── model.onnx      modèle de trajectoires entraîné (v4, ~2,9 Mo) embarqué dans le
+│       │                   dépôt : utilisé par défaut, sans réentraînement ni téléchargement
+│       └── syms.txt        charset CTC du modèle online (format PyLaIA, <ctc> = blank)
 ├── src/
 │   ├── lib.rs          lib ecriture_rs (modules partagés bin + outils)
 │   ├── main.rs         UI egui, capture souris/touch, debounce, options CLI
@@ -278,6 +282,12 @@ Sortie : `~/.cache/ecriture-rs/online/{model.onnx,syms.txt}` — l'app la prend
 **automatiquement** (sans option), ou via `--online-model CHEMIN.onnx
 [--online-syms syms.txt]`. `recognize_strokes` passe par le modèle de
 trajectoires ; `recognize(img)` reste sur le CRNN image (baseline).
+
+Le modèle entraîné (v4) est **embarqué dans le dépôt** : `assets/online/{model.onnx,syms.txt}`.
+Sans option ni cache, l'app utilise ce modèle embarqué (cherché à côté du binaire,
+dans `./assets/online/` et à la racine du crate) : un clone frais suffit, aucun
+réentraînement. Un modèle réentraîné placé dans `~/.cache/ecriture-rs/online/`
+reste prioritaire sur la version embarquée.
 
 ## Roadmap
 

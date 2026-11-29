@@ -36,7 +36,7 @@ cargo run --release --bin uinput-pilot -- ...      # pilote /dev/uinput (record/
   `wordseg.rs` (segmentation de la ligne en mots, scale-space inspiré de githubharald/WordDetector, mode `--word-seg`),
   `inkml.rs` (lecteur InkML type IAM, inspiré de MartinThoma/hwrt), `eval.rs` (CER/WER + harnais de benchmark).
 - `src/bin/` : `train-digits-lr` (réentraînement offline du LR MNIST), `uinput-pilot` (record/replay input), `bench-iam` (CER ligne vs `--word-seg` sur dossier InkML ou images+GT).
-- `assets/` : poids et lexique embarqués (`digits-lr.f32`, `lexique-fr.txt`, `mnist-samples.bin`).
+- `assets/` : poids et lexique embarqués (`digits-lr.f32`, `lexique-fr.txt`, `mnist-samples.bin`, `online/model.onnx` + `online/syms.txt` — modèle de trajectoires entraîné, utilisé par défaut sans réentraînement).
 - `tools/export-model/` : conversions de poids **hors ligne** (Python autorisé ici uniquement, jamais au runtime).
 - `examples/` : `to_safetensors`, `export_pth`, `dump_pth` (partage de poids).
 

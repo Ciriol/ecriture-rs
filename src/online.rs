@@ -10,7 +10,7 @@
 //! Mesure (readme, roadmap) : rten ~150-220× plus rapide que candle sur la
 //! récurrence en CPU (T=200 : 1.3 ms vs 231 ms).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rten_tensor::{AsView, Layout};
@@ -20,6 +20,37 @@ use crate::recognizer::{ctc_beam_decode_nbest_lm, ctc_greedy_decode, Recognizer}
 
 /// Nombre de points rééchantillonnés par stroke pour les features online.
 pub const T_PER_STROKE: usize = 8;
+
+/// Cherche le modèle de trajectoires **embarqué dans le dépôt**
+/// (`assets/online/model.onnx` + `assets/online/syms.txt`, modèle entraîné
+/// distribué avec le code — pas besoin de réentraîner pour utiliser l'app)
+/// dans les emplacements de distribution par défaut :
+/// 1. `assets/online/` à côté de l'exécutable (zip distribué binaire + assets/)
+/// 2. `./assets/online/` (répertoire courant, ex. `cargo run` depuis la racine)
+/// 3. racine du crate au moment du build (`CARGO_MANIFEST_DIR`)
+/// Retourne (model.onnx, syms.txt) si trouvé, None sinon.
+pub fn find_embedded_online() -> Option<(PathBuf, PathBuf)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            dirs.push(d.join("assets").join("online"));
+        }
+    }
+    dirs.push(PathBuf::from("assets").join("online"));
+    dirs.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("online"),
+    );
+    for d in dirs {
+        let onnx = d.join("model.onnx");
+        let syms = d.join("syms.txt");
+        if onnx.is_file() && syms.is_file() {
+            return Some((onnx, syms));
+        }
+    }
+    None
+}
 
 /// Recognizer hybride : trajectoires via rten (.onnx), image via `inner`.
 pub struct OnlineRecognizer {
@@ -130,6 +161,22 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(name)
+    }
+
+    /// Le modèle de trajectoires entraîné est embarqué dans le dépôt
+    /// (assets/online/) et retrouvé par la recherche automatique.
+    #[test]
+    fn modele_online_embarque_trouve() {
+        let (onnx, syms) = find_embedded_online().expect("assets/online/ embarqué dans le dépôt");
+        assert!(onnx.ends_with("assets/online/model.onnx"));
+        assert!(syms.ends_with("assets/online/syms.txt"));
+        assert!(onnx.is_file() && syms.is_file());
+        // le .onnx embarqué se charge bien dans rten
+        let rec = OnlineRecognizer::load(&onnx, &syms, Box::new(MockRecognizer), 1, 1).unwrap();
+        let t = 8;
+        let feats = vec![0.0f32; t * ink::FEATURE_F];
+        let (logits, width) = rec.logits(&feats, t).unwrap();
+        assert!(width > 0 && !logits.is_empty());
     }
 
     fn read_f32(path: &std::path::Path) -> Vec<f32> {

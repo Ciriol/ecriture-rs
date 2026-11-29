@@ -272,6 +272,70 @@ impl InkApp {
         });
     }
 
+    /// Sélecteur de modèle (menu déroulant) + indicateurs (description, modèle
+    /// online rten actif), affiché en bas à gauche du panneau résultat.
+    fn model_selector_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let selected = if self.model_loading {
+                "chargement…".to_string()
+            } else {
+                // Le nom du menu reflète la pile réelle : le modèle online
+                // rten fait la reconnaissance, l'entrée CRNN n'est que le
+                // repli image (« image · … »).
+                let base = self.model_sources[self.model_index].menu_label();
+                match &self.online_model {
+                    Some(_) => format!("online rten + {base}"),
+                    None => base,
+                }
+            };
+            let mut new_index = self.model_index;
+            egui::ComboBox::from_id_salt("model_choice")
+                .width(360.0)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (i, s) in self.model_sources.iter().enumerate() {
+                        ui.selectable_value(&mut new_index, i, s.menu_label());
+                    }
+                });
+            if !self.model_loading && new_index != self.model_index {
+                self.model_index = new_index;
+                self.start_model_load(new_index, ui.ctx().clone());
+            }
+            // Indicateurs à droite de la ligne : description + modèle online.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let desc_color = if self.model_loading {
+                    egui::Color32::GOLD
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.model_desc).small().color(desc_color),
+                    )
+                    .truncate(),
+                );
+                // Indicateur explicite du modèle de trajectoires (online rten)
+                // actif : le desc ci-dessus est tronqué et ne le montre pas.
+                let (online_txt, online_color) = match &self.online_model {
+                    Some(o) if self.model_loading => {
+                        ("online rten : chargement…".to_string(), egui::Color32::GOLD)
+                    }
+                    Some(o) => (format!("online rten : {o}"), egui::Color32::DARK_GREEN),
+                    None => (
+                        "sans modèle online (CRNN image seul)".to_string(),
+                        egui::Color32::GRAY,
+                    ),
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(online_txt).small().color(online_color),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    }
+
     /// Bascule sur le modèle reçu de l'arrière-plan et re-reconnaît ce qui
     /// est à l'écran avec le nouveau modèle.
     fn apply_loaded_model(&mut self, rec: Box<dyn Recognizer>, desc: String, online: Option<String>) {
@@ -636,66 +700,7 @@ impl InkApp {
                 }
                 ui.label(format!("{} strokes", self.strokes.len()));
                 ui.checkbox(&mut self.debug, "debug");
-                ui.separator();
-                // Sélecteur de modèle + indication du modèle actif, à droite.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let selected = if self.model_loading {
-                        "chargement…".to_string()
-                    } else {
-                        // Le nom du menu reflète la pile réelle : le modèle online
-                        // rten fait la reconnaissance, l'entrée CRNN n'est que le
-                        // repli image (« image · … »).
-                        let base = self.model_sources[self.model_index].menu_label();
-                        match &self.online_model {
-                            Some(_) => format!("online rten + {base}"),
-                            None => base,
-                        }
-                    };
-                    let mut new_index = self.model_index;
-                    egui::ComboBox::from_id_salt("model_choice")
-                        .width(360.0)
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for (i, s) in self.model_sources.iter().enumerate() {
-                                ui.selectable_value(&mut new_index, i, s.menu_label());
-                            }
-                        });
-                    if !self.model_loading && new_index != self.model_index {
-                        self.model_index = new_index;
-                        self.start_model_load(new_index, ui.ctx().clone());
-                    }
-                    let desc_color = if self.model_loading {
-                        egui::Color32::GOLD
-                    } else {
-                        egui::Color32::GRAY
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&self.model_desc).small().color(desc_color),
-                        )
-                        .truncate(),
-                    );
-                    // Indicateur explicite du modèle de trajectoires (online rten)
-                    // actif : le desc ci-dessus est tronqué et ne le montre pas.
-                    let (online_txt, online_color) = match &self.online_model {
-                        Some(o) if self.model_loading => {
-                            ("online rten : chargement…".to_string(), egui::Color32::GOLD)
-                        }
-                        Some(o) => {
-                            (format!("online rten : {o}"), egui::Color32::DARK_GREEN)
-                        }
-                        None => (
-                            "sans modèle online (CRNN image seul)".to_string(),
-                            egui::Color32::GRAY,
-                        ),
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(online_txt).small().color(online_color),
-                        )
-                        .truncate(),
-                    );
-                });
+                // Le sélecteur de modèle est en bas à gauche (panneau résultat).
             });
         });
 
@@ -707,6 +712,9 @@ impl InkApp {
             .min_size(120.0)
             .max_size(500.0)
             .show(ui, |ui| {
+                // En haut du panneau bas, à gauche : menu des modèles + indicateurs.
+                self.model_selector_ui(ui);
+                ui.separator();
                 ui.horizontal(|ui| {
                     // En mode debug, le panneau est splitté : 4/5 à gauche pour
                     // la reconnaissance (texte + vérité terrain), 1/5 à droite
@@ -1209,6 +1217,9 @@ enum ModelSource {
     /// Classifieur de chiffres isolés 0-9 (LR softmax MNIST embarqué,
     /// src/digits.rs) : reconnaît un glyphe unique, pas une ligne de texte.
     Digits,
+    /// Modèle de trajectoires online (rten, .onnx) SEUL : reconnaissance de
+    /// strokes par le modèle de trajectoires, sans CRNN image (fallback = mock).
+    Online,
 }
 
 impl ModelSource {
@@ -1239,6 +1250,7 @@ impl ModelSource {
             }
             ModelSource::Url(u) => format!("poids distants {u} · PyLaIA · français"),
             ModelSource::Digits => "chiffres isolés 0-9 · LR softmax MNIST (embarqué)".to_string(),
+            ModelSource::Online => "online rten · trajectoires [1,T,8] (français)".to_string(),
         }
     }
 
@@ -1247,7 +1259,7 @@ impl ModelSource {
     /// (online rten) qui fait la reconnaissance de strokes.
     fn menu_label(&self) -> String {
         match self {
-            ModelSource::Digits => self.label(),
+            ModelSource::Digits | ModelSource::Online => self.label(),
             _ => format!("image · {}", self.label()),
         }
     }
@@ -1275,10 +1287,13 @@ fn initial_source(cfg: &Config) -> ModelSource {
     }
 }
 
-/// Modèles proposés dans le menu de l'UI : les 3 dépôts connus, plus la source
-/// initiale (locale) en tête si elle n'en fait pas déjà partie.
+/// Modèles proposés dans le menu de l'UI : le modèle online rten (entrée
+/// principale, reconnaissance de trajectoires), les 3 dépôts CRNN image
+/// (repli), les chiffres isolés, plus la source initiale (locale) en tête si
+/// elle n'en fait pas déjà partie.
 fn model_choices(initial: &ModelSource) -> Vec<ModelSource> {
     let mut v = vec![
+        ModelSource::Online,
         ModelSource::Repo("Sachin-0001/crnn-iam-handwriting".to_string()),
         ModelSource::Repo("Teklia/pylaia-rimes".to_string()),
         ModelSource::Repo("Felix92/doctr-torch-crnn-mobilenet-v3-large-french".to_string()),
@@ -1335,6 +1350,8 @@ fn try_build_recognizer(
         // Le backend chiffres isolés n'a pas de checkpoint : géré directement
         // par build_recognizer (DigitRecognizer).
         ModelSource::Digits => anyhow::bail!("source Digits sans checkpoint (voir build_recognizer)"),
+        // Le modèle online seul est géré directement par build_recognizer.
+        ModelSource::Online => anyhow::bail!("source Online sans CRNN (voir build_recognizer)"),
     };
     let config_text = std::fs::read_to_string(&config_json).unwrap_or_default();
     let mconfig: model::ModelConfig = serde_json::from_str(&config_text).unwrap_or_default();
@@ -1418,6 +1435,61 @@ fn load_digit_classifier(cfg: &Config) -> Option<DigitClassifier> {
     }
 }
 
+/// Résout le modèle online (.onnx) : --online-model > cache
+/// ~/.cache/ecriture-rs/online/model.onnx (réentraîné, prioritaire) > embarqué
+/// assets/online/model.onnx du dépôt.
+fn resolve_online_model(cfg: &Config) -> Option<String> {
+    cfg.online_model.clone().or_else(|| {
+        let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        ecriture_rs::online::find_embedded_online()
+            .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
+    })
+}
+
+/// Libellé affiché dans l'UI pour un modèle online (fichier + origine).
+fn online_info_label(p: &str) -> String {
+    let path = std::path::Path::new(p);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string());
+    let tag = if p.contains("assets/online") {
+        "embarqué"
+    } else if path.starts_with(ecriture_rs::model::cache_dir()) {
+        "cache"
+    } else {
+        "custom"
+    };
+    format!("{name} ({tag})")
+}
+
+/// syms.txt associé à un .onnx online : --online-syms > à côté du .onnx > cache
+/// > dérivé du nom du .onnx.
+fn online_syms_path(cfg: &Config, onnx_path: &std::path::Path) -> String {
+    if let Some(s) = &cfg.online_syms {
+        return s.clone();
+    }
+    if let Some(dir) = onnx_path.parent() {
+        let s = dir.join("syms.txt");
+        if s.is_file() {
+            return s.to_string_lossy().into_owned();
+        }
+    }
+    let def = ecriture_rs::model::cache_dir().join("online/syms.txt");
+    if def.is_file() {
+        def.to_string_lossy().into_owned()
+    } else {
+        onnx_path
+            .with_extension("")
+            .with_extension("syms.txt")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 /// Construit le reconnaisseur d'une source ; en cas d'échec, repli sur le
 /// MockRecognizer et la description contient l'erreur. La source `Digits`
 /// construit un `DigitRecognizer` (chiffres isolés) ; les autres sources CRNN
@@ -1432,6 +1504,50 @@ fn build_recognizer(
     opts: DecodeOptions,
     device: &candle_core::Device,
 ) -> (Box<dyn Recognizer>, String, Option<String>) {
+    // 0) Source Online : modèle de trajectoires SEUL (fallback image = mock).
+    if matches!(src, ModelSource::Online) {
+        let Some(onnx) = resolve_online_model(cfg) else {
+            return (
+                Box::new(MockRecognizer),
+                "online rten · aucun modèle .onnx trouvé (--online-model, cache ou embarqué)"
+                    .to_string(),
+                None,
+            );
+        };
+        let info = online_info_label(&onnx);
+        let onnx_path = std::path::PathBuf::from(&onnx);
+        let syms = online_syms_path(cfg, &onnx_path);
+        let lex_on = opts.lexicon.is_some() && opts.lm_weight > 0.0;
+        let lm_on = opts.char_lm_weight > 0.0 && opts.lexicon.is_some();
+        return match ecriture_rs::online::OnlineRecognizer::prepare(
+            &onnx_path,
+            std::path::Path::new(&syms),
+            opts,
+        ) {
+            Ok(parts) => {
+                let mut desc = format!("online rten {onnx}");
+                if lex_on {
+                    desc.push_str(" · rescoring lexique");
+                }
+                if lm_on {
+                    desc.push_str(" · LM char");
+                }
+                (
+                    Box::new(ecriture_rs::online::OnlineRecognizer::new(
+                        parts,
+                        Box::new(MockRecognizer),
+                    )),
+                    desc,
+                    Some(info),
+                )
+            }
+            Err(e) => (
+                Box::new(MockRecognizer),
+                format!("online rten {onnx} · ERREUR ({e:#}) → reconnaissance simulée"),
+                None,
+            ),
+        };
+    }
     // 1) Reconnaisseur de base, identique quel que soit le choix du menu :
     //    Digits (LR 28x28) ou CRNN (+ hybrid chiffres + word-seg), avec repli
     //    sur Mock si le chargement du checkpoint échoue.
@@ -1490,53 +1606,12 @@ fn build_recognizer(
     if is_digits {
         return (rec, desc, None);
     }
-    let online_model = cfg.online_model.clone().or_else(|| {
-        let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
-        if p.is_file() {
-            return Some(p.to_string_lossy().into_owned());
-        }
-        ecriture_rs::online::find_embedded_online()
-            .map(|(onnx, _)| onnx.to_string_lossy().into_owned())
-    });
-    // Libellé affiché dans l'UI pour le modèle online actif.
-    let online_info = online_model.as_ref().map(|p| {
-        let path = std::path::Path::new(p);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.clone());
-        let tag = if p.contains("assets/online") {
-            "embarqué"
-        } else if path.starts_with(ecriture_rs::model::cache_dir()) {
-            "cache"
-        } else {
-            "custom"
-        };
-        format!("{name} ({tag})")
-    });
-    let Some(onnx) = online_model else {
+    let Some(onnx) = resolve_online_model(cfg) else {
         return (rec, desc, None);
     };
+    let online_info = Some(online_info_label(&onnx));
     let onnx_path = std::path::PathBuf::from(&onnx);
-    let syms = cfg.online_syms.clone().unwrap_or_else(|| {
-        // syms.txt à côté du .onnx retenu (cache ou embarqué)
-        if let Some(dir) = onnx_path.parent() {
-            let s = dir.join("syms.txt");
-            if s.is_file() {
-                return s.to_string_lossy().into_owned();
-            }
-        }
-        let def = ecriture_rs::model::cache_dir().join("online/syms.txt");
-        if def.is_file() {
-            def.to_string_lossy().into_owned()
-        } else {
-            onnx_path
-                .with_extension("")
-                .with_extension("syms.txt")
-                .to_string_lossy()
-                .into_owned()
-        }
-    });
+    let syms = online_syms_path(cfg, &onnx_path);
     // Le chemin online utilise les mêmes options de décodage que le CRNN :
     // rescoring lexique (--lm-weight, --lexicon) et LM de caractères en
     // shallow fusion (--char-lm-weight).
@@ -1861,11 +1936,15 @@ mod tests {
         // Le backend chiffres isolés (LR MNIST) est proposé dans le menu.
         assert!(v.contains(&ModelSource::Digits));
         assert!(ModelSource::Digits.label().contains("LR softmax MNIST"));
+        // Le modèle online rten est proposé en entrée de menu.
+        assert!(v.contains(&ModelSource::Online));
+        assert!(ModelSource::Online.label().contains("online rten"));
+        assert!(ModelSource::Online.menu_label().contains("online rten"));
         // Pas de doublon si la source initiale est déjà un dépôt connu.
         let rimes = ModelSource::Repo("Teklia/pylaia-rimes".into());
         let v2 = model_choices(&rimes);
         assert_eq!(v2.iter().filter(|s| **s == rimes).count(), 1);
-        assert_eq!(v2.len(), 4); // 3 repos + Digits
+        assert_eq!(v2.len(), 5); // Online + 3 repos + Digits
     }
 
     #[test]
@@ -1970,6 +2049,20 @@ mod tests {
         // actif au-dessus du mock (reconnaissance de trajectoires disponible).
         assert!(online.is_some(), "online embarqué actif malgré l'erreur CRNN");
         assert!(desc.contains("online rten"), "desc={desc}");
+        assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+    }
+
+    /// Entrée de menu « online rten » : modèle de trajectoires seul (fallback
+    /// image = mock), modèle embarqué trouvé et chargé.
+    #[test]
+    fn build_recognizer_online_seul() {
+        let cfg = Config::default();
+        let (mut rec, desc, online) =
+            build_recognizer(&ModelSource::Online, &cfg, DecodeOptions::default(), &candle_core::Device::Cpu);
+        assert!(desc.contains("online rten"), "desc={desc}");
+        // modèle trouvé (cache sur cette machine, embarqué sinon)
+        let info = online.expect("modèle online trouvé (cache ou embarqué)");
+        assert!(info.contains("cache") || info.contains("embarqué"), "info={info}");
         assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
     }
 

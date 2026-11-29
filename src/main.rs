@@ -975,6 +975,12 @@ struct Config {
     weights_dir: Option<String>,
     /// Dépôt Hugging Face téléchargé si --pth absent (modèle par défaut).
     repo: String,
+    /// Modèle de trajectoires (online) au format .onnx, lu par rten (pur Rust).
+    /// `recognize_strokes` passe alors par ce modèle ; l'image reste sur le CRNN.
+    online_model: Option<String>,
+    /// Charset (syms.txt, format PyLaIA) du modèle online ; défaut : syms.txt
+    /// à côté du fichier .onnx.
+    online_syms: Option<String>,
     /// Hauteur d'entrée du modèle (défaut: image_height du config.json, ou
     /// input_shape[1] pour un modèle doctR).
     input_h: Option<u32>,
@@ -1041,6 +1047,8 @@ impl Default for Config {
             weights_url: None,
             weights_dir: None,
             repo: "Sachin-0001/crnn-iam-handwriting".to_string(),
+            online_model: None,
+            online_syms: None,
             input_h: None,
             input_w: None,
             norm: Norm::NegOneOne,
@@ -1314,12 +1322,42 @@ fn build_recognizer(
                 }
                 None => Box::new(r),
             };
-            if cfg.word_seg {
+            let rec: Box<dyn Recognizer> = if cfg.word_seg {
                 desc.push_str(" · mots: scale-space (inspiré de githubharald/WordDetector)");
                 let render_h = cfg.input_h.unwrap_or(32).max(32) * 2;
-                (Box::new(WordSegRecognizer::new(inner, render_h)), desc)
+                Box::new(WordSegRecognizer::new(inner, render_h))
             } else {
-                (inner, desc)
+                inner
+            };
+            // Modèle de trajectoires (online) en .onnx lu par rten, par-dessus
+            // le CRNN image (qui reste le fallback pour recognize(img)).
+            if let Some(onnx) = &cfg.online_model {
+                let onnx_path = std::path::PathBuf::from(onnx);
+                let syms = cfg.online_syms.clone().unwrap_or_else(|| {
+                    onnx_path
+                        .with_extension("")
+                        .with_extension("syms.txt")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                match ecriture_rs::online::OnlineRecognizer::load(
+                    &onnx_path,
+                    std::path::Path::new(&syms),
+                    rec,
+                    cfg.beam,
+                    cfg.nbest,
+                ) {
+                    Ok(online) => {
+                        desc.push_str(&format!(" · online rten {onnx}"));
+                        (Box::new(online), desc)
+                    }
+                    Err(e) => (
+                        Box::new(MockRecognizer),
+                        format!("{desc} · ERREUR online ({e:#}) → reconnaissance simulée"),
+                    ),
+                }
+            } else {
+                (rec, desc)
             }
         }
         Err(e) => (
@@ -1343,6 +1381,9 @@ fn usage_exit() -> ! {
          --word-seg : segmente la ligne en mots (scale-space, inspiré de\n\
          \x20         githubharald/WordDetector) et reconnaît chaque mot séparément,\n\
          \x20         joint par des espaces ; repli ligne entière si 1 seul mot.\n\
+         --online-model MODELE.onnx [--online-syms syms.txt] : modèle de\n\
+         \x20         trajectoires (online) lu par rten (pur Rust) pour recognize_strokes ;\n\
+         \x20         syms.txt par défaut à côté du .onnx ; l'image reste sur le CRNN.\n\
          --digits auto|off|PATH : classifieur de chiffres isolés (LR softmax MNIST,\n\
          \x20         poids embarqués assets/digits-lr.f32) ; un glyphe isolé dont la\n\
          \x20         confiance >= --digits-threshold (défaut 0.85) est reconnu comme\n\
@@ -1399,6 +1440,12 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Config {
             "--weights-url" => cfg.weights_url = Some(args.next().unwrap_or_else(|| usage_exit())),
             "--weights-dir" => cfg.weights_dir = Some(args.next().unwrap_or_else(|| usage_exit())),
             "--repo" => cfg.repo = args.next().unwrap_or_else(|| usage_exit()),
+            "--online-model" => {
+                cfg.online_model = Some(args.next().unwrap_or_else(|| usage_exit()))
+            }
+            "--online-syms" => {
+                cfg.online_syms = Some(args.next().unwrap_or_else(|| usage_exit()))
+            }
             "--input-h" => {
                 cfg.input_h = Some(
                     args.next()

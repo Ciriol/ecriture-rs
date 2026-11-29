@@ -1,0 +1,195 @@
+//! Modèle de trajectoires (online) : un petit réseau récurrent (BiLSTM/LRU)
+//! sur les features de strokes `[1, T, 8]`, exporté en **.onnx** hors ligne
+//! (tools/export-model/, Python autorisé là uniquement) et lu au runtime par
+//! **rten** — crate 100 % Rust, aucun runtime ONNX C++/Python (voir AGENTS.md).
+//!
+//! Le CRNN image (`CrnnRecognizer`) reste le fallback pour `recognize(img)` ;
+//! `recognize_strokes` passe par le modèle de trajectoires quand il est chargé
+//! (`--online-model`), sinon par le rendu image (fallback par défaut du trait).
+//!
+//! Mesure (readme, roadmap) : rten ~150-220× plus rapide que candle sur la
+//! récurrence en CPU (T=200 : 1.3 ms vs 231 ms).
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rten_tensor::AsView;
+
+use crate::ink;
+use crate::recognizer::{ctc_beam_decode_nbest_lm, ctc_greedy_decode, Recognizer};
+
+/// Nombre de points rééchantillonnés par stroke pour les features online.
+pub const T_PER_STROKE: usize = 8;
+
+/// Recognizer hybride : trajectoires via rten (.onnx), image via `inner`.
+pub struct OnlineRecognizer {
+    model: rten::Model,
+    charset: Vec<char>,
+    blank_id: usize,
+    inner: Box<dyn Recognizer>,
+    beam: usize,
+    nbest: usize,
+}
+
+impl OnlineRecognizer {
+    /// Charge un modèle `.onnx` (entrée `[1, T, F]` nommée ou non, sortie
+    /// logits `[1, T, C]`) + son charset `syms.txt` (format PyLaIA,
+    /// `<ctc>` = blank). `inner` sert de fallback image.
+    pub fn load(
+        onnx_path: &Path,
+        syms_path: &Path,
+        inner: Box<dyn Recognizer>,
+        beam: usize,
+        nbest: usize,
+    ) -> Result<Self> {
+        let model = rten::Model::load_file(onnx_path)
+            .with_context(|| format!("chargement du modèle rten {}", onnx_path.display()))?;
+        let (charset, blank_id) = crate::pylaia::pylaia_charset(syms_path)?;
+        Ok(Self {
+            model,
+            charset,
+            blank_id,
+            inner,
+            beam,
+            nbest,
+        })
+    }
+
+    /// Logits aplatis `[1, T, C]` du modèle de trajectoires pour des features
+    /// `feats` de `t` pas de temps × `ink::FEATURE_F`.
+    pub fn logits(&self, feats: &[f32], t: usize) -> Result<Vec<f32>> {
+        let f = ink::FEATURE_F;
+        anyhow::ensure!(
+            feats.len() == t * f,
+            "features: {} valeurs pour t={t} × f={f}",
+            feats.len()
+        );
+        let input = rten_tensor::Tensor::<f32>::from_data(&[1, t, f], feats.to_vec());
+        let out = self
+            .model
+            .run_one(input.into(), None)
+            .context("inférence rten")?;
+        let t_out = out
+            .into_tensor::<f32>()
+            .context("sortie du modèle rten : pas un tenseur f32")?;
+        Ok(t_out.iter().copied().collect())
+    }
+}
+
+impl Recognizer for OnlineRecognizer {
+    fn recognize_strokes(&mut self, strokes: &[ink::Stroke]) -> Result<String> {
+        let feats = ink::strokes_to_features(strokes, T_PER_STROKE);
+        let t = feats.len() / ink::FEATURE_F;
+        if t == 0 {
+            return Ok(String::new());
+        }
+        let logits = self.logits(&feats, t)?;
+        let c = self.charset.len();
+        if self.beam <= 1 {
+            Ok(ctc_greedy_decode(
+                &logits,
+                t,
+                c,
+                &self.charset,
+                self.blank_id,
+            ))
+        } else {
+            let nbest = ctc_beam_decode_nbest_lm(
+                &logits,
+                t,
+                c,
+                &self.charset,
+                self.beam,
+                self.nbest,
+                self.blank_id,
+                None,
+            );
+            Ok(nbest
+                .into_iter()
+                .next()
+                .map(|(s, _)| s)
+                .unwrap_or_default())
+        }
+    }
+
+    fn recognize(&mut self, img: &image::GrayImage) -> Result<String> {
+        // Pas de modèle de trajectoires pour une image : fallback CRNN image.
+        self.inner.recognize(img)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recognizer::MockRecognizer;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn read_f32(path: &std::path::Path) -> Vec<f32> {
+        std::fs::read(path)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    /// Le chemin rten produit les mêmes logits que la référence torch
+    /// (fixture exportée offline, poids embarqués dans le .onnx).
+    #[test]
+    fn rten_parite_avec_reference_torch() {
+        let rec = OnlineRecognizer::load(
+            &fixture("model.onnx"),
+            &fixture("syms.txt"),
+            Box::new(MockRecognizer),
+            1,
+            1,
+        )
+        .unwrap();
+        for i in 0..2 {
+            let t = if i == 0 { 20 } else { 60 };
+            let x = read_f32(&fixture(&format!("x{i}.f32")));
+            let y_ref = read_f32(&fixture(&format!("y{i}.f32")));
+            let logits = rec.logits(&x, t).unwrap();
+            assert_eq!(logits.len(), y_ref.len());
+            let max_diff = logits
+                .iter()
+                .zip(&y_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "écart rten vs torch: {max_diff}");
+        }
+    }
+
+    /// Reconnaissance de strokes de bout en bout (features -> rten -> CTC
+    /// glouton) : sortie déterministe enregistrée avec la fixture.
+    #[test]
+    fn recognize_strokes_de_bout_en_bout() {
+        let mut rec = OnlineRecognizer::load(
+            &fixture("model.onnx"),
+            &fixture("syms.txt"),
+            Box::new(MockRecognizer),
+            1,
+            1,
+        )
+        .unwrap();
+        let stroke = ink::Stroke {
+            points: (0..10)
+                .map(|i| ink::Point {
+                    x: i as f32 * 5.0,
+                    y: (i as f32 * 0.7).sin() * 20.0,
+                    t: i as f64 * 0.016,
+                    pressure: 0.8,
+                })
+                .collect(),
+        };
+        let txt = rec.recognize_strokes(&[stroke]).unwrap();
+        // Poids aléatoires de la fixture : la chaîne est arbitraire mais
+        // déterministe — on la fige comme régression du plumbing rten.
+        assert_eq!(txt, "v!g");
+        assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+    }
+}

@@ -11,6 +11,7 @@ pub mod ink;
 pub mod inkml;
 pub mod lexicon;
 pub mod model;
+pub mod online;
 pub mod pylaia;
 pub mod recognizer;
 pub mod tablet;

@@ -1,8 +1,11 @@
 # AGENTS.md — ecriture-rs
 
 Prise de notes avec reconnaissance d'écriture manuscrite quasi temps réel :
-**100 % Rust, inférence 100 % locale** (candle, CPU) — aucun Python, aucun ONNX,
-aucun cloud au runtime. Licence **GPL-2.0**. Readme complet (fonctionnement,
+**100 % Rust, inférence 100 % locale** (candle, CPU) — aucun Python, aucun runtime
+ONNX C++/Python (onnxruntime), aucun cloud au runtime. **Lecture de fichiers
+`.onnx` autorisée en pur Rust via rten** (décision 29/11/2026 : rten mesuré
+~150-220× plus rapide que candle sur la récurrence en CPU, voir readme roadmap).
+Licence **GPL-2.0**. Readme complet (fonctionnement,
 architecture, utilisation) : `readme.md`. Docs, UI et commits en **français**.
 
 ## Prérequis
@@ -28,6 +31,7 @@ cargo run --bin session-export -- --list          # sessions Vibe journalisées 
 - `src/main.rs` : binaire de l'app (egui/eframe).
 - `src/lib.rs` + modules — pipeline de reconnaissance :
   `ink.rs` (strokes → image), `model.rs` / `pylaia.rs` / `doctr.rs` (backends CRNN-CTC, poids `.pth` chargés via `pthrs`),
+  `online.rs` (modèle de trajectoires `.onnx` lu via rten, pur Rust),
   `recognizer.rs` (beam search CTC N-best + rescoring), `charlm.rs` + `lexicon.rs` (LM de caractères + lexique FR embarqué),
   `digits.rs` (classifieur de chiffres isolés, LR softmax MNIST embarquée), `tablet.rs` (stylet evdev),
   `wordseg.rs` (segmentation de la ligne en mots, scale-space inspiré de githubharald/WordDetector, mode `--word-seg`),
@@ -43,7 +47,7 @@ cargo run --bin session-export -- --list          # sessions Vibe journalisées 
 - **Parité bit-à-bit vs PyTorch** requise sur les 3 backends : logits `max|diff| < 6e-5` (tests `parite_*`).
 - **Prétraitement** (contrat) : bounding box à 75 % de la hauteur, largeur min 2×hauteur, trait ~hauteur/10, lissage du bruit, resize **bilinéaire** vers `--input-h` (32), normalisation `p/127.5 - 1`.
 - Poids des modèles : cache HF (`--repo`) ou fichiers locaux (`--pth` / `--weights-dir`) ; l'inférence reste locale.
-- Ne pas introduire de dépendance Python/ONNX/cloud au runtime.
+- Ne pas introduire de dépendance Python/ONNX-runtime (C++/Python)/cloud au runtime ; les fichiers `.onnx` sont lus par **rten** (crate Rust pure), voir `src/online.rs`.
 
 ## Sessions Vibe (OBLIGATOIRE)
 

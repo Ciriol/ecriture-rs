@@ -15,6 +15,10 @@ eframe = { version = "0.37", features = ["serde", "glow"] }
 egui = { version = "0.37", features = ["serde"] }
 candle-core = "0.11"
 image = "0.25"
+# Modèle de trajectoires (online) : lecture de .onnx en pur Rust (voir AGENTS.md :
+# aucun runtime ONNX C++/Python ; rten est une crate Rust pure).
+rten = "0.28"
+rten-tensor = "0.28"
 anyhow = "1.0"
 evdev = "0.13.2"
 candle-nn = "0.11.1"

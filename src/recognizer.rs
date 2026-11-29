@@ -293,7 +293,7 @@ impl Default for DecodeOptions {
 
 /// Si `char_lm_weight > 0` et pas de LM fourni, construit le LM de caractères
 /// depuis le lexique actif, restreint au charset du modèle.
-fn ensure_char_lm(opts: &mut DecodeOptions, charset: &[char]) {
+pub(crate) fn ensure_char_lm(opts: &mut DecodeOptions, charset: &[char]) {
     if opts.char_lm.is_none() && opts.char_lm_weight > 0.0 {
         opts.char_lm = opts
             .lexicon

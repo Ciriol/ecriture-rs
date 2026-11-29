@@ -1430,7 +1430,9 @@ fn build_recognizer(
         };
     }
     let digits = load_digit_classifier(cfg);
-    match try_build_recognizer(src, cfg, opts, device) {
+    // opts est cloné pour le CRNN : le modèle online reçoit les mêmes options
+    // de décodage (beam, N-best, rescoring lexique, LM de caractères).
+    match try_build_recognizer(src, cfg, opts.clone(), device) {
         Ok((r, mut desc)) => {
             let inner: Box<dyn Recognizer> = match digits {
                 Some(clf) => {
@@ -1504,15 +1506,25 @@ fn build_recognizer(
                             .into_owned()
                     }
                 });
+                // Le chemin online utilise les mêmes options de décodage que le
+                // CRNN : rescoring lexique (--lm-weight, --lexicon) et LM de
+                // caractères en shallow fusion (--char-lm-weight).
+                let lex_on = opts.lexicon.is_some() && opts.lm_weight > 0.0;
+                let lm_on = opts.char_lm_weight > 0.0 && opts.lexicon.is_some();
                 match ecriture_rs::online::OnlineRecognizer::load(
                     &onnx_path,
                     std::path::Path::new(&syms),
                     rec,
-                    cfg.beam,
-                    cfg.nbest,
+                    opts,
                 ) {
                     Ok(online) => {
                         desc.push_str(&format!(" · online rten {onnx}"));
+                        if lex_on {
+                            desc.push_str(" · rescoring lexique");
+                        }
+                        if lm_on {
+                            desc.push_str(" · LM char");
+                        }
                         (Box::new(online), desc, online_info)
                     }
                     Err(e) => (

@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use rten_tensor::{AsView, Layout};
 
 use crate::ink;
-use crate::recognizer::{ctc_beam_decode_nbest_lm, ctc_greedy_decode, Recognizer};
+use crate::recognizer::{
+    ctc_beam_decode_nbest_lm, ctc_greedy_decode, ensure_char_lm, rescore_nbest, DecodeOptions,
+    Recognizer,
+};
 
 /// Nombre de points rééchantillonnés par stroke pour les features online.
 pub const T_PER_STROKE: usize = 8;
@@ -58,8 +61,10 @@ pub struct OnlineRecognizer {
     charset: Vec<char>,
     blank_id: usize,
     inner: Box<dyn Recognizer>,
-    beam: usize,
-    nbest: usize,
+    /// Options de décodage (beam, N-best, rescoring lexique, LM de caractères)
+    /// — identiques au chemin CRNN image : le lexique FR et le LM char s'appliquent
+    /// aussi au modèle de trajectoires.
+    opts: DecodeOptions,
     /// Dernières features envoyées au modèle (`[T, FEATURE_F]`), pour le debug.
     last_feats: Vec<f32>,
 }
@@ -67,24 +72,25 @@ pub struct OnlineRecognizer {
 impl OnlineRecognizer {
     /// Charge un modèle `.onnx` (entrée `[1, T, F]` nommée ou non, sortie
     /// logits `[1, T, C]`) + son charset `syms.txt` (format PyLaIA,
-    /// `<ctc>` = blank). `inner` sert de fallback image.
+    /// `<ctc>` = blank). `inner` sert de fallback image. `opts` = options de
+    /// décodage (beam/nbest/lexique/LM char) ; le LM de caractères est construit
+    /// depuis le lexique actif si `char_lm_weight > 0`, restreint au charset.
     pub fn load(
         onnx_path: &Path,
         syms_path: &Path,
         inner: Box<dyn Recognizer>,
-        beam: usize,
-        nbest: usize,
+        mut opts: DecodeOptions,
     ) -> Result<Self> {
         let model = rten::Model::load_file(onnx_path)
             .with_context(|| format!("chargement du modèle rten {}", onnx_path.display()))?;
         let (charset, blank_id) = crate::pylaia::pylaia_charset(syms_path)?;
+        ensure_char_lm(&mut opts, &charset);
         Ok(Self {
             model,
             charset,
             blank_id,
             inner,
-            beam,
-            nbest,
+            opts,
             last_feats: Vec::new(),
         })
     }
@@ -123,7 +129,10 @@ impl Recognizer for OnlineRecognizer {
         self.last_feats = feats.clone();
         let (logits, width) = self.logits(&feats, t)?;
         let c = self.charset.len();
-        if self.beam <= 1 {
+        // Décodage identique au chemin CRNN image (CrnnRecognizer::decode) :
+        // beam CTC N-best avec shallow fusion du LM de caractères, puis
+        // rescoring des N-best par le lexique de langue (ex. lexique-fr embarqué).
+        if self.opts.beam_size <= 1 {
             Ok(ctc_greedy_decode(
                 &logits,
                 width,
@@ -132,21 +141,27 @@ impl Recognizer for OnlineRecognizer {
                 self.blank_id,
             ))
         } else {
+            let lm = self
+                .opts
+                .char_lm
+                .as_ref()
+                .map(|l| (l, self.opts.char_lm_weight));
             let nbest = ctc_beam_decode_nbest_lm(
                 &logits,
                 width,
                 c,
                 &self.charset,
-                self.beam,
-                self.nbest,
+                self.opts.beam_size,
+                self.opts.nbest,
                 self.blank_id,
-                None,
+                lm,
             );
-            Ok(nbest
-                .into_iter()
-                .next()
-                .map(|(s, _)| s)
-                .unwrap_or_default())
+            Ok(match &self.opts.lexicon {
+                Some(lex) if self.opts.lm_weight > 0.0 && nbest.len() > 1 => {
+                    rescore_nbest(&nbest, lex, self.opts.lm_weight)
+                }
+                _ => nbest.into_iter().next().map(|(s, _)| s).unwrap_or_default(),
+            })
         }
     }
 
@@ -175,6 +190,18 @@ mod tests {
             .join(name)
     }
 
+    /// Options de décodage "greedy sans lexique" (comportement historique des tests).
+    fn opts_greedy() -> DecodeOptions {
+        DecodeOptions {
+            beam_size: 1,
+            nbest: 1,
+            lm_weight: 0.0,
+            lexicon: None,
+            char_lm_weight: 0.0,
+            char_lm: None,
+        }
+    }
+
     /// Le modèle de trajectoires entraîné est embarqué dans le dépôt
     /// (assets/online/) et retrouvé par la recherche automatique.
     #[test]
@@ -184,7 +211,8 @@ mod tests {
         assert!(syms.ends_with("assets/online/syms.txt"));
         assert!(onnx.is_file() && syms.is_file());
         // le .onnx embarqué se charge bien dans rten
-        let rec = OnlineRecognizer::load(&onnx, &syms, Box::new(MockRecognizer), 1, 1).unwrap();
+        let rec =
+            OnlineRecognizer::load(&onnx, &syms, Box::new(MockRecognizer), opts_greedy()).unwrap();
         let t = 8;
         let feats = vec![0.0f32; t * ink::FEATURE_F];
         let (logits, width) = rec.logits(&feats, t).unwrap();
@@ -207,8 +235,7 @@ mod tests {
             &fixture("model.onnx"),
             &fixture("syms.txt"),
             Box::new(MockRecognizer),
-            1,
-            1,
+            opts_greedy(),
         )
         .unwrap();
         for i in 0..2 {
@@ -235,8 +262,7 @@ mod tests {
             &fixture("model.onnx"),
             &fixture("syms.txt"),
             Box::new(MockRecognizer),
-            1,
-            1,
+            opts_greedy(),
         )
         .unwrap();
         let stroke = ink::Stroke {
@@ -258,5 +284,45 @@ mod tests {
         let feats = rec.last_input_features().expect("features debug");
         assert_eq!(feats.len(), T_PER_STROKE * ink::FEATURE_F);
         assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+    }
+
+    /// Le décodage online applique le même pipeline que le CRNN image : avec
+    /// beam > 1 + lexique, le LM de caractères est construit depuis le lexique
+    /// (restreint au charset du modèle) et le N-best est rescoré par le lexique.
+    #[test]
+    fn decode_online_avec_lexique_et_lm_char() {
+        let opts = DecodeOptions {
+            beam_size: 8,
+            nbest: 4,
+            lm_weight: 2.0,
+            lexicon: Some(crate::lexicon::Lexicon::embedded_fr()),
+            char_lm_weight: 0.4,
+            char_lm: None,
+        };
+        let mut rec = OnlineRecognizer::load(
+            &fixture("model.onnx"),
+            &fixture("syms.txt"),
+            Box::new(MockRecognizer),
+            opts,
+        )
+        .unwrap();
+        // LM char construit depuis le lexique actif, restreint au charset
+        assert!(rec.opts.char_lm.is_some());
+        let stroke = ink::Stroke {
+            points: (0..10)
+                .map(|i| ink::Point {
+                    x: i as f32 * 5.0,
+                    y: (i as f32 * 0.7).sin() * 20.0,
+                    t: i as f64 * 0.016,
+                    pressure: 0.8,
+                })
+                .collect(),
+        };
+        // Poids aléatoires de la fixture : on vérifie que le chemin complet
+        // (beam + LM char + rescoring lexique) tourne et reste déterministe.
+        let txt1 = rec.recognize_strokes(&[stroke.clone()]).unwrap();
+        let txt2 = rec.recognize_strokes(&[stroke]).unwrap();
+        assert_eq!(txt1, txt2);
+        assert!(rec.last_input_features().is_some());
     }
 }

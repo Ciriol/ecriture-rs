@@ -80,10 +80,10 @@ Priorité de résolution : `--pth` > `--weights-url` > `--weights-dir` > auto-lo
 | `--renderer glow\|wgpu` | `wgpu` (Vulkan) | backend de rendu eframe. Sur les vieux iGPU Intel (Haswell), Mesa Vulkan est incomplet (`MESA-INTEL: warning: Haswell Vulkan support is incomplete`, risques de crash) : utiliser `--renderer glow` (OpenGL), ou env `ECRITURE_RENDERER=glow` |
 | `--word-seg` | off | segmente la ligne en mots (`src/wordseg.rs`, méthode scale-space de Manmatha & Srimal, inspirée de githubharald/WordDetector : noyau gaussien anisotrope + Otsu + composantes connexes, 100 % local sans poids) puis reconnaît **chaque mot séparément**, joints par des espaces explicites ; repli sur la ligne entière si un seul mot est détecté |
 | `--lexicon PATH\|none` | lexique français embarqué (`assets/lexique-fr.txt`) | fichier "1 mot par ligne" pour le rescoring N-best ; `none` désactive le lexique |
-| `--beam N` | `16` | largeur du beam search CTC (`1` = décodage glouton) |
-| `--nbest N` | `8` | nombre d'hypothèses N-best rescorées par le lexique |
-| `--lm-weight F` | `2.0` | poids du lexique : `score = logp_ctc/len + F × couverture_lexicale` (`0` = désactivé) |
-| `--char-lm-weight F` | `0.4` | poids du LM de caractères (unigrammes+bigrammes, construit depuis le lexique actif) en **shallow fusion pendant le beam CTC** — inspiré de [githubharald/CTCDecoder](https://github.com/githubharald/CTCDecoder) (`beam_search` + `LanguageModel`) : chaque extension de préfixe ajoute `F × ln P(c \| dernier char)`, score LM normalisé par la longueur en fin de beam. `0` = désactivé ; sans lexique (`--lexicon none`) pas de LM char |
+| `--beam N` | `16` | largeur du beam search CTC (`1` = décodage glouton) — s'applique au CRNN image **et** au modèle online rten |
+| `--nbest N` | `8` | nombre d'hypothèses N-best rescorées par le lexique (idem, les deux chemins) |
+| `--lm-weight F` | `2.0` | poids du lexique : `score = logp_ctc/len + F × couverture_lexicale` (`0` = désactivé) — rescoring N-best du CRNN image **et** du modèle online |
+| `--char-lm-weight F` | `0.4` | poids du LM de caractères (unigrammes+bigrammes, construit depuis le lexique actif) en **shallow fusion pendant le beam CTC** — inspiré de [githubharald/CTCDecoder](https://github.com/githubharald/CTCDecoder) (`beam_search` + `LanguageModel`) : chaque extension de préfixe ajoute `F × ln P(c \| dernier char)`, score LM normalisé par la longueur en fin de beam. `0` = désactivé ; sans lexique (`--lexicon none`) pas de LM char. S'applique au CRNN image **et** au modèle online rten |
 | `--digits auto\|off\|PATH` | `auto` | classifieur de chiffres isolés (LR softmax MNIST) : `auto` = poids embarqués `assets/digits-lr.f32`, `off` = désactivé (que le CRNN), `PATH` = poids custom (.f32 brut 31400 o ou .json `{"w":[[…784…]x10],"b":[…10…]}`, repli sur l'embarqué si illisible) |
 | `--digits-threshold F` | `0.85` | confiance softmax minimale pour qu'un glyphe isolé soit reconnu comme chiffre 0-9 par le LR ; sinon repli sur le CRNN |
 
@@ -281,7 +281,12 @@ tools/export-model/.venv/bin/python tools/export-model/eval-online.py
 Sortie : `~/.cache/ecriture-rs/online/{model.onnx,syms.txt}` — l'app la prend
 **automatiquement** (sans option), ou via `--online-model CHEMIN.onnx
 [--online-syms syms.txt]`. `recognize_strokes` passe par le modèle de
-trajectoires ; `recognize(img)` reste sur le CRNN image (baseline).
+trajectoires ; `recognize(img)` reste sur le CRNN image (baseline). Le décodage
+du modèle online est **le même que celui du CRNN** : beam CTC N-best
+(`--beam`, `--nbest`) avec LM de caractères en shallow fusion
+(`--char-lm-weight`) puis rescoring des N-best par le lexique de langue
+(`--lm-weight`, lexique FR embarqué par défaut) — le lexique français s'applique
+donc aussi à la reconnaissance de trajectoires.
 
 Le modèle entraîné (v4) est **embarqué dans le dépôt** : `assets/online/{model.onnx,syms.txt}`.
 Sans option ni cache, l'app utilise ce modèle embarqué (cherché à côté du binaire,

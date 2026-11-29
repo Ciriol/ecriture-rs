@@ -130,34 +130,59 @@ fn main() -> Result<()> {
     // 2) modèle : deux instances identiques (ligne entière / enveloppé word-seg)
     let device = Device::Cpu;
     let (pth, vocab, config_json) = download_model_files(&repo)?;
-    let mconfig: ModelConfig = serde_json::from_str(&std::fs::read_to_string(config_json)?)?;
-    let input_h = mconfig.image_height.unwrap_or(32);
+    let config_text = std::fs::read_to_string(&config_json).unwrap_or_default();
+    let mconfig: ModelConfig = serde_json::from_str(&config_text).unwrap_or_default();
+    // Backend PyLaIA si syms.txt est à côté du checkpoint (ex. Teklia/pylaia-rimes),
+    // comme dans main.rs.
+    let pylaia_syms = pth
+        .parent()
+        .map(|d| d.join("syms.txt"))
+        .filter(|p| p.exists());
+    let input_h = if pylaia_syms.is_some() {
+        128
+    } else {
+        mconfig.image_height.unwrap_or(32)
+    };
+    let input_w = mconfig
+        .input_shape
+        .as_ref()
+        .and_then(|s| s.get(2).copied().map(|v| v as u32))
+        .unwrap_or(128);
     let lex = match &lexicon_path {
         Some(p) => Some(ecriture_rs::lexicon::Lexicon::load(p)?),
         None => None,
     };
     let mk = || {
-        CrnnRecognizer::with_options(
-            &pth,
-            &vocab,
-            mconfig.num_classes.unwrap_or(80),
-            mconfig.hidden_size.unwrap_or(256),
-            input_h,
-            Norm::NegOneOne,
-            DecodeOptions {
-                beam_size: beam,
-                nbest,
-                lm_weight,
-                lexicon: lex.clone(),
-                char_lm_weight,
-                char_lm: None,
-            },
-            &device,
-        )
-        .unwrap()
+        let opts = DecodeOptions {
+            beam_size: beam,
+            nbest,
+            lm_weight,
+            lexicon: lex.clone(),
+            char_lm_weight,
+            char_lm: None,
+        };
+        if let Some(syms) = &pylaia_syms {
+            CrnnRecognizer::with_pylaia(&pth, syms, input_h, opts, &device).unwrap()
+        } else if mconfig.is_doctr() {
+            let dcfg: ecriture_rs::doctr::DoctrConfig = serde_json::from_str(&config_text).unwrap();
+            CrnnRecognizer::with_doctr(&pth, &dcfg, 128, input_h, input_w, opts, &device).unwrap()
+        } else {
+            CrnnRecognizer::with_options(
+                &pth,
+                &vocab,
+                mconfig.num_classes.unwrap_or(80),
+                mconfig.hidden_size.unwrap_or(256),
+                input_h,
+                Norm::NegOneOne,
+                opts,
+                &device,
+            )
+            .unwrap()
+        }
     };
     let mut line = mk();
-    let mut seg = WordSegRecognizer::new(Box::new(mk()), input_h * 2);
+    // render_h comme dans main.rs : input_h CLI (défaut 32) × 2
+    let mut seg = WordSegRecognizer::new(Box::new(mk()), 64);
 
     // 3) benchmark
     let t0 = std::time::Instant::now();

@@ -1,10 +1,10 @@
 //! Modèle PyLaIA LaiaCRNN (ex. Teklia/pylaia-rimes, français, CER ~4.5% sur RIMES),
 //! chargé en pur Rust depuis un `weights.ckpt` (state_dict torch, lu via pthrs).
 //!
-//! Architecture (laia/models/htr/laia_crnn.py + defaults CreateCRNNArgs) :
+//! Architecture (laia/models/htr/laia_crnn.py + fichier `model` du dépôt HF) :
 //!   4 blocs ConvBlock : conv 3x3 pad 1 (sans biais, batchnorm=true) + BatchNorm
-//!     + LeakyReLU(0.01) + MaxPool(2,2) pour les 3 premiers blocs, pas de pool au 4e
-//!     -> features [1, 48, 16, W/8] pour une entrée de hauteur 128
+//!     + LeakyReLU(0.01) + MaxPool poolsize [(2,2),(2,2),(0,0),(2,1)]
+//!     -> features [1, 48, 16, W/4] pour une entrée de hauteur 128
 //!   sequencer columnwise : [1, 48, 16, W'] -> [W', 1, 768]
 //!   LSTM(768, 256, num_layers=3, bidirectional=True)  -> [W', 1, 512]
 //!   Linear(512, num_labels=100)                         -> logits [W', 1, 100]
@@ -62,7 +62,7 @@ pub fn pylaia_charset(syms_path: &Path) -> Result<(Vec<char>, usize)> {
 
 /// CRNN PyLaIA (LaiaCRNN) : 4 blocs CNN + LSTM 3 couches bidir + linear.
 pub struct PylaiaCrnn {
-    blocks: Vec<(Conv2d, BatchNorm, bool)>,
+    blocks: Vec<(Conv2d, BatchNorm, Option<(usize, usize)>)>,
     lstms_f: Vec<LSTM>,
     lstms_r: Vec<LSTM>,
     linear: Linear,
@@ -106,12 +106,17 @@ impl PylaiaCrnn {
         let map = load_state_dict(pth_path, device)?;
         let vb = VarBuilder::from_tensors(map, DType::F32, device);
 
-        // 4 blocs : channels 12, 24, 48, 48 ; pool (2,2) sur les 3 premiers.
+        // 4 blocs : channels 12, 24, 48, 48 ; poolsize PyLaIA [(2,2),(2,2),(0,0),(2,1)]
+        // (cf. fichier `model` du dépôt HF : le 3e bloc ne pool pas, le 4e pool
+        // seulement en hauteur) -> features [1, 48, 16, W/4] pour une entrée de
+        // hauteur 128.
         let channels = [12usize, 24, 48, 48];
+        let pools = [(2usize, 2usize), (2, 2), (0, 0), (2, 1)];
         let mut blocks = Vec::new();
         let mut in_ch = 1usize;
         for (i, &out_ch) in channels.iter().enumerate() {
-            let pool = i < 3;
+            let (ph, pw) = pools[i];
+            let pool = if ph * pw >= 2 { Some((ph, pw)) } else { None };
             let conv = Conv2d::new(
                 vb.pp(format!("conv.{i}.conv")).get((out_ch, in_ch, 3, 3), "weight")?,
                 None, // batchnorm=true -> pas de biais
@@ -143,7 +148,10 @@ impl PylaiaCrnn {
             let y = conv.forward(&f)?;
             let y = bn.forward_t(&y, false)?;
             let y = leaky_relu(&y, 0.01)?;
-            f = if *pool { y.max_pool2d(2)? } else { y };
+            f = match pool {
+                Some((ph, pw)) => y.max_pool2d_with_stride((*ph, *pw), (*ph, *pw))?,
+                None => y,
+            };
         }
         Ok(f)
     }
@@ -175,7 +183,7 @@ impl PylaiaCrnn {
         Ok(logits)
     }
 
-    /// Entrée [1, 1, 128, W] (valeurs 0..1, fond 0, encre 1) -> log-prob [1, W/8, num_classes].
+    /// Entrée [1, 1, 128, W] (valeurs 0..1, fond 0, encre 1) -> log-prob [1, W/4, num_classes].
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let logits = self.forward_raw(x)?;
         Ok(candle_nn::ops::log_softmax(&logits, 2)?)

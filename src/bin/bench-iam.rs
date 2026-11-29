@@ -18,6 +18,7 @@
 //!   --char-lm-weight F poids du LM de caractères (défaut 0.0)
 //!   --lexicon PATH     lexique de rescoring (sinon aucun)
 //!   --limit N          ne benchmarker que les N premiers échantillons
+//!   --cuda             inférence sur GPU CUDA 0 (build --features cuda)
 
 use std::path::PathBuf;
 
@@ -32,7 +33,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: bench-iam <DIR> [--images] [--gt FILE.json] [--repo owner/name]\n\
          \x20         [--beam N] [--nbest N] [--lm-weight F] [--char-lm-weight F]\n\
-         \x20         [--lexicon PATH] [--limit N]"
+         \x20         [--lexicon PATH] [--limit N] [--cuda]"
     );
     std::process::exit(2)
 }
@@ -48,6 +49,7 @@ fn main() -> Result<()> {
     let mut char_lm_weight = 0.0f64;
     let mut lexicon_path: Option<PathBuf> = None;
     let mut limit = usize::MAX;
+    let mut use_cuda = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -65,6 +67,7 @@ fn main() -> Result<()> {
             }
             "--lexicon" => lexicon_path = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--limit" => limit = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            "--cuda" => use_cuda = true,
             "-h" | "--help" => usage(),
             other if dir.is_none() && !other.starts_with('-') => dir = Some(PathBuf::from(other)),
             other => {
@@ -128,7 +131,19 @@ fn main() -> Result<()> {
     eprintln!("{} échantillons depuis {}", samples.len(), dir.display());
 
     // 2) modèle : deux instances identiques (ligne entière / enveloppé word-seg)
-    let device = Device::Cpu;
+    let device = if use_cuda {
+        #[cfg(feature = "cuda")]
+        {
+            Device::new_cuda(0).context("initialisation CUDA (GPU 0)")?
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            anyhow::bail!("binaire compilé sans la feature `cuda` (rebuild : cargo build --release --features cuda --bin bench-iam)")
+        }
+    } else {
+        Device::Cpu
+    };
+    eprintln!("device: {device:?}");
     let (pth, vocab, config_json) = download_model_files(&repo)?;
     let config_text = std::fs::read_to_string(&config_json).unwrap_or_default();
     let mconfig: ModelConfig = serde_json::from_str(&config_text).unwrap_or_default();

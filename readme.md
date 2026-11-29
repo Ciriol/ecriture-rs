@@ -198,6 +198,10 @@ ligne entière vs `--word-seg` (CER/WER, `src/bin/bench-iam.rs`, lecteur InkML
 cargo run --release --bin bench-iam -- /chemin/vers/iam_inkml --limit 50
 # ou images + GT (json {"fichier.png": "vérité", ...} ou sidecar <image>.txt) :
 cargo run --release --bin bench-iam -- /chemin/vers/images --images --gt gt.json
+# accélération GPU (T600 etc.) : build avec la feature cuda, cudarc en
+# dynamic-linking (CUDARC_CUDA_VERSION=13040 si toolkit 13.5) :
+CUDA_HOME=/opt/cuda CUDARC_CUDA_VERSION=13040 cargo build --release --features cuda --bin bench-iam
+cargo run --release --features cuda --bin bench-iam -- /chemin/vers/images --images --gt gt.json --cuda
 ```
 
 Le prétraitement colle au handler officiel du modèle : rendu des strokes en image
@@ -207,10 +211,18 @@ trait ~hauteur/10, lissage du bruit capteur, puis resize **bilinéaire** à
 Décodage CTC par **beam search N-best** (`--beam`, `--nbest`) puis **rescoring par
 lexique** (`--lm-weight`, lexique français embarqué par défaut). Benchmarks réels
 (tests `#[ignore]`) :
-- IAM (Sachin, 10 lignes, lexique anglais de calibration) : CER glouton 0.1025 →
-  beam+lexique **0.0968** (modèle annoncé à 0.126 sur tout son test)
-- RIMES (PyLaIA FR, 12 lignes test) : CER beam ≈ **0.29** sur ces 12 premières
-  lignes (le modèle annonce 4.5 % sur les 778 lignes du test)
+- IAM (`Teklia/IAM-line` test, 100 lignes, beam 16 + LM char 0.4 + lexique) :
+  CER corpus **0.145** ligne / 0.185 word-seg (modèle Sachin annoncé à 0.126)
+- RIMES (`Teklia/RIMES-2011-line` test, 100 premières lignes, PyLaIA FR) :
+  CER corpus **0.060** beam 16 seul, **0.053** avec LM char 0.4 + lexique FR
+  poids 2 (WER 0.23 → 0.19, 35/100 lignes exactes) — référence torch glouton
+  sur les mêmes images : 0.0595 ; le modèle annonce 4.53 % sur les 778 lignes
+  du test. Le mode word-seg reste moins bon sur les scans (CER 0.24) à cause
+  d'une sous-segmentation (6.7 mots détectés vs 7.4 attendus) : il est pensé
+  pour les strokes rendus par l'app, pas les scans.
+  (avant correction du poolsize CNN PyLaIA [(2,2),(2,2),(0,0),(2,1)], le CER
+  était ~0.45 : la largeur était pooled deux fois trop, les lignes longues
+  s'effondraient)
 - Parité Rust vs PyTorch validée sur les 3 backends (logits max|diff| < 6e-5) :
   `cargo test --release -- --ignored parite`
 - Classifieur de chiffres isolés (LR softmax MNIST embarqué) : accuracy

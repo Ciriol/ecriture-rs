@@ -3,6 +3,13 @@ name = "ecriture-rs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+# Inférence GPU optionnelle (benchs) : build avec `--features cuda` et
+# CUDA_HOME renseigné (cudarc en dynamic-linking, pas besoin de nvcc au link).
+# Par défaut, tout reste 100 % CPU.
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
 [dependencies]
 eframe = { version = "0.37", features = ["serde", "glow"] }
 egui = { version = "0.37", features = ["serde"] }

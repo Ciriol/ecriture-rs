@@ -52,8 +52,12 @@ struct InkApp {
     /// Mode debug : affiche les événements d'entrée reçus.
     debug: bool,
     debug_info: String,
-    /// Image envoyée au modèle lors de la dernière reconnaissance (mode debug).
+    /// Image envoyée au modèle lors de la dernière reconnaissance (mode debug,
+    /// backend image uniquement — un modèle online ne produit pas d'image).
     debug_img: Option<egui::ColorImage>,
+    /// Features de trajectoire `[T, 8]` envoyées au modèle online lors de la
+    /// dernière reconnaissance (mode debug) : positions normalisées en tête.
+    debug_feats: Option<Vec<f32>>,
     /// Réception des événements du stylet lus via evdev.
     tablet_rx: Option<Receiver<TabletEvent>>,
     /// Compteur d'événements tablette reçus (pour le mode debug).
@@ -164,6 +168,7 @@ impl InkApp {
             debug: false,
             debug_info: String::new(),
             debug_img: None,
+            debug_feats: None,
             tablet_rx,
             tablet_count: 0,
             model_sources,
@@ -515,7 +520,7 @@ impl InkApp {
             Ok(text) => self.result = text,
             Err(e) => self.result = format!("erreur: {e:#}"),
         }
-        self.update_debug_img();
+        self.update_debug();
         self.finalized = self.strokes.len();
         self.pending_text.clear();
         self.sync_export_label();
@@ -533,7 +538,7 @@ impl InkApp {
             Ok(text) => self.pending_text = text,
             Err(e) => self.pending_text = format!("erreur: {e:#}"),
         }
-        self.update_debug_img();
+        self.update_debug();
         self.sync_export_label();
     }
 
@@ -550,8 +555,9 @@ impl InkApp {
         self.sync_export_label();
     }
 
-    /// En mode debug, récupère l'image envoyée au modèle pour l'afficher.
-    fn update_debug_img(&mut self) {
+    /// En mode debug, récupère ce qui a été envoyé au modèle pour l'afficher :
+    /// l'image (backend image) ou les features de trajectoire (modèle online).
+    fn update_debug(&mut self) {
         if self.debug {
             self.debug_img = self.recognizer.last_input_image().map(|g| {
                 egui::ColorImage::from_gray(
@@ -559,6 +565,10 @@ impl InkApp {
                     g.as_raw(),
                 )
             });
+            self.debug_feats = self
+                .recognizer
+                .last_input_features()
+                .map(|f| f.to_vec());
         }
     }
 }
@@ -848,8 +858,44 @@ impl InkApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        // Mode debug : image envoyée au modèle, affichée en haut à droite (x4).
-        if self.debug && let Some(ci) = &self.debug_img {
+        // Mode debug : ce qui est envoyé au modèle, en haut à droite.
+        // - modèle online (rten) : la trajectoire rééchantillonnée, c.-à-d. les
+        //   points (px, py) des features [1, T, 8] (positions normalisées) ;
+        // - backend image : l'image rendue envoyée au CRNN (x4).
+        if self.debug && let Some(feats) = &self.debug_feats {
+            let f = ecriture_rs::ink::FEATURE_F;
+            let t = feats.len() / f;
+            egui::Window::new(format!("trajectoire modèle T={t} · entrée [1,{t},{f}]"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+                .show(ui.ctx(), |ui| {
+                    let (rect, _resp) =
+                        ui.allocate_exact_size(egui::vec2(256.0, 256.0), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                        egui::StrokeKind::Inside,
+                    );
+                    // px, py ∈ [-1, 1] -> coordonnées du plot (y vers le haut)
+                    let pts: Vec<egui::Pos2> = feats
+                        .chunks_exact(f)
+                        .map(|c| {
+                            egui::pos2(
+                                rect.left() + (c[0] + 1.0) / 2.0 * rect.width(),
+                                rect.bottom() - (c[1] + 1.0) / 2.0 * rect.height(),
+                            )
+                        })
+                        .collect();
+                    if pts.len() >= 2 {
+                        painter.add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        ));
+                    }
+                    ui.label(format!("{t} pas × {f} features (px,py,dx,dy,dt,p,cos,sin)"));
+                });
+        } else if self.debug && let Some(ci) = &self.debug_img {
             let tex = ui
                 .ctx()
                 .load_texture("debug_input", ci.clone(), egui::TextureOptions::NEAREST);

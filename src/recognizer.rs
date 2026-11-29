@@ -38,6 +38,13 @@ pub trait Recognizer: Send {
         None
     }
 
+    /// Dernières features de trajectoire `[T, FEATURE_F]` effectivement
+    /// envoyées au modèle online (positions normalisées px,py en tête), pour
+    /// l'affichage debug. `None` pour les modèles image (aucune trajectoire).
+    fn last_input_features(&self) -> Option<&[f32]> {
+        None
+    }
+
     /// Reconnaissance de trajectoires (online). Par défaut : rendu en image
     /// puis `recognize` (baseline CRNN). Un modèle de séquences (LRU/transformer
     /// sur features [1, T, F]) surchargera cette méthode.

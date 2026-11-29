@@ -60,6 +60,8 @@ pub struct OnlineRecognizer {
     inner: Box<dyn Recognizer>,
     beam: usize,
     nbest: usize,
+    /// Dernières features envoyées au modèle (`[T, FEATURE_F]`), pour le debug.
+    last_feats: Vec<f32>,
 }
 
 impl OnlineRecognizer {
@@ -83,6 +85,7 @@ impl OnlineRecognizer {
             inner,
             beam,
             nbest,
+            last_feats: Vec::new(),
         })
     }
 
@@ -117,6 +120,7 @@ impl Recognizer for OnlineRecognizer {
         if t == 0 {
             return Ok(String::new());
         }
+        self.last_feats = feats.clone();
         let (logits, width) = self.logits(&feats, t)?;
         let c = self.charset.len();
         if self.beam <= 1 {
@@ -149,6 +153,14 @@ impl Recognizer for OnlineRecognizer {
     fn recognize(&mut self, img: &image::GrayImage) -> Result<String> {
         // Pas de modèle de trajectoires pour une image : fallback CRNN image.
         self.inner.recognize(img)
+    }
+
+    fn last_input_features(&self) -> Option<&[f32]> {
+        if self.last_feats.is_empty() {
+            None
+        } else {
+            Some(&self.last_feats)
+        }
     }
 }
 
@@ -241,6 +253,10 @@ mod tests {
         // Poids aléatoires de la fixture : la chaîne est arbitraire mais
         // déterministe — on la fige comme régression du plumbing rten.
         assert_eq!(txt, "v!g");
+        // Les features envoyées au modèle sont exposées pour le debug UI :
+        // 1 stroke rééchantillonné en T_PER_STROKE points × FEATURE_F.
+        let feats = rec.last_input_features().expect("features debug");
+        assert_eq!(feats.len(), T_PER_STROKE * ink::FEATURE_F);
         assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
     }
 }

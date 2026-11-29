@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rten_tensor::AsView;
+use rten_tensor::{AsView, Layout};
 
 use crate::ink;
 use crate::recognizer::{ctc_beam_decode_nbest_lm, ctc_greedy_decode, Recognizer};
@@ -55,9 +55,10 @@ impl OnlineRecognizer {
         })
     }
 
-    /// Logits aplatis `[1, T, C]` du modèle de trajectoires pour des features
-    /// `feats` de `t` pas de temps × `ink::FEATURE_F`.
-    pub fn logits(&self, feats: &[f32], t: usize) -> Result<Vec<f32>> {
+    /// Logits aplatis `[1, T_out, C]` + largeur `T_out` du modèle de trajectoires
+    /// pour des features `feats` de `t` pas de temps × `ink::FEATURE_F`.
+    /// (Le modèle peut sous-échantillonner en temps : T_out != t.)
+    pub fn logits(&self, feats: &[f32], t: usize) -> Result<(Vec<f32>, usize)> {
         let f = ink::FEATURE_F;
         anyhow::ensure!(
             feats.len() == t * f,
@@ -72,7 +73,9 @@ impl OnlineRecognizer {
         let t_out = out
             .into_tensor::<f32>()
             .context("sortie du modèle rten : pas un tenseur f32")?;
-        Ok(t_out.iter().copied().collect())
+        let dims = t_out.shape().to_vec();
+        let width = dims.get(1).copied().unwrap_or(t);
+        Ok((t_out.iter().copied().collect(), width))
     }
 }
 
@@ -83,12 +86,12 @@ impl Recognizer for OnlineRecognizer {
         if t == 0 {
             return Ok(String::new());
         }
-        let logits = self.logits(&feats, t)?;
+        let (logits, width) = self.logits(&feats, t)?;
         let c = self.charset.len();
         if self.beam <= 1 {
             Ok(ctc_greedy_decode(
                 &logits,
-                t,
+                width,
                 c,
                 &self.charset,
                 self.blank_id,
@@ -96,7 +99,7 @@ impl Recognizer for OnlineRecognizer {
         } else {
             let nbest = ctc_beam_decode_nbest_lm(
                 &logits,
-                t,
+                width,
                 c,
                 &self.charset,
                 self.beam,
@@ -153,7 +156,8 @@ mod tests {
             let t = if i == 0 { 20 } else { 60 };
             let x = read_f32(&fixture(&format!("x{i}.f32")));
             let y_ref = read_f32(&fixture(&format!("y{i}.f32")));
-            let logits = rec.logits(&x, t).unwrap();
+            let (logits, width) = rec.logits(&x, t).unwrap();
+            assert_eq!(width, t); // la fixture ne sous-échantillonne pas
             assert_eq!(logits.len(), y_ref.len());
             let max_diff = logits
                 .iter()

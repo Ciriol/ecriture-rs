@@ -1331,14 +1331,25 @@ fn build_recognizer(
             };
             // Modèle de trajectoires (online) en .onnx lu par rten, par-dessus
             // le CRNN image (qui reste le fallback pour recognize(img)).
-            if let Some(onnx) = &cfg.online_model {
+            // Sans --online-model, on cherche ~/.cache/ecriture-rs/online/model.onnx.
+            let online_model = cfg.online_model.clone().or_else(|| {
+                let p = ecriture_rs::model::cache_dir().join("online/model.onnx");
+                p.exists().then(|| p.to_string_lossy().into_owned())
+            });
+            if let Some(onnx) = &online_model {
                 let onnx_path = std::path::PathBuf::from(onnx);
                 let syms = cfg.online_syms.clone().unwrap_or_else(|| {
-                    onnx_path
-                        .with_extension("")
-                        .with_extension("syms.txt")
-                        .to_string_lossy()
-                        .into_owned()
+                    let def = ecriture_rs::model::cache_dir()
+                        .join("online/syms.txt");
+                    if def.exists() {
+                        def.to_string_lossy().into_owned()
+                    } else {
+                        onnx_path
+                            .with_extension("")
+                            .with_extension("syms.txt")
+                            .to_string_lossy()
+                            .into_owned()
+                    }
                 });
                 match ecriture_rs::online::OnlineRecognizer::load(
                     &onnx_path,

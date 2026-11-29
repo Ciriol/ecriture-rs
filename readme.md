@@ -138,6 +138,8 @@ ecriture-rs/
 │   ├── recognizer.rs   trait Recognizer, backends CRNN + DigitRecognizer + HybridRecognizer
 │   │                   (glyphe isolé -> LR chiffres si confiance >= seuil, sinon CRNN),
 │   │                   beam CTC N-best + rescoring lexique
+│   ├── online.rs       modèle de trajectoires [1,T,8] en .onnx lu par rten (pur Rust),
+│   │                   --online-model (défaut ~/.cache/ecriture-rs/online/model.onnx)
 │   └── bin/
 │       ├── train-digits-lr.rs  entraîne le LR MNIST depuis un dossier IDX (60k images,
 │       │                       ~16 s en release, accuracy ~92 %) et écrit assets/digits-lr.f32
@@ -299,6 +301,33 @@ cargo run --bin session-export -- --export <id> --out /tmp/vibe-sessions-export
 python3 .agents/skills/archive-vibe-sessions/rebase_vibe_sessions.py /tmp/vibe-sessions-export
 git push --force-with-lease vibe-archive vibe vibe-interface vibe-reconnaissance
 ```
+
+## Base online et modèle de trajectoires (rten)
+
+Pipeline **hors ligne** (Python autorisé uniquement dans `tools/export-model/`,
+jamais au runtime) puis inférence 100 % Rust via **rten** :
+
+```bash
+# 1) télécharger les bases de tracés online dans ~/.cache/ecriture-rs/datasets/
+tools/export-model/fetch-online-datasets.sh
+#    - IAM-OnDB (EN) : sous-ensemble lineStrokes de github.com/kmr-rohit/LstmOnlineHTR
+#      (~14k lignes XML + labels.mlf) ; la base officielle est derrière formulaire
+#    - MathWriting+ (FR, InkML) : Zenodo 15091575 (~1.1 Go, 250k expressions)
+#    - IRONOFF : zip officiel a2ia.com mort (409), aucun miroir libre trouvé —
+#      MathWriting+ couvre le français online ; déposer IRONOFF/ dans datasets/ si
+#      on récupère le zip un jour
+# 2) base unifiée (features [T,8] identiques à src/ink.rs) -> online-base.parquet
+tools/export-model/.venv/bin/python tools/export-model/prepare-online-base.py
+# 3) entraînement petit transformer [1,T,8] + CTC -> ONNX (T dynamique) + syms.txt
+tools/export-model/.venv/bin/python tools/export-model/train-online.py --epochs 30
+# 4) évaluation CER/latence sur le split test
+tools/export-model/.venv/bin/python tools/export-model/eval-online.py
+```
+
+Sortie : `~/.cache/ecriture-rs/online/{model.onnx,syms.txt}` — l'app la prend
+**automatiquement** (sans option), ou via `--online-model CHEMIN.onnx
+[--online-syms syms.txt]`. `recognize_strokes` passe par le modèle de
+trajectoires ; `recognize(img)` reste sur le CRNN image (baseline).
 
 ## Roadmap
 

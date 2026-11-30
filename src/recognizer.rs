@@ -52,6 +52,17 @@ pub trait Recognizer: Send {
         let img = crate::ink::render_to_image(strokes, 64);
         self.recognize(&img)
     }
+
+    /// Remplace les options de décodage **à chaud** (graphe workflow du mode
+    /// debug : étapes activables/désactivables). Par défaut : ignoré.
+    fn set_decode_options(&mut self, _opts: &DecodeOptions) {}
+
+    /// Active/désactive le classifieur de chiffres isolés (reconnaissance
+    /// hybride). Par défaut : ignoré.
+    fn set_digits_active(&mut self, _on: bool) {}
+
+    /// Active/désactive la segmentation en mots. Par défaut : ignoré.
+    fn set_word_seg_active(&mut self, _on: bool) {}
 }
 
 /// Décodage glouton CTC : argmax par pas de temps, dédoublonnage,
@@ -598,6 +609,17 @@ impl Recognizer for CrnnRecognizer {
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.last_input.as_ref()
     }
+
+    fn set_decode_options(&mut self, opts: &DecodeOptions) {
+        let mut o = opts.clone();
+        // Garde le LM de caractères déjà construit (restreint au charset) si
+        // les nouvelles options n'en fournissent pas.
+        if o.char_lm.is_none() {
+            o.char_lm = self.opts.char_lm.clone();
+        }
+        ensure_char_lm(&mut o, &self.charset);
+        self.opts = o;
+    }
 }
 
 /// Bouchon pour faire tourner l'UI sans modèle (renvoie une chaîne factice).
@@ -669,6 +691,8 @@ pub struct HybridRecognizer {
     inner: Box<dyn Recognizer>,
     digits: Option<crate::digits::DigitClassifier>,
     digit_threshold: f32,
+    /// Chiffres activables/désactivables à chaud (graphe workflow du mode debug).
+    digits_on: bool,
 }
 
 impl HybridRecognizer {
@@ -681,12 +705,13 @@ impl HybridRecognizer {
             inner,
             digits,
             digit_threshold,
+            digits_on: true,
         }
     }
 
     /// Le classifieur de chiffres est-il actif ?
     pub fn digits_active(&self) -> bool {
-        self.digits.is_some()
+        self.digits.is_some() && self.digits_on
     }
 
     pub fn digit_threshold(&self) -> f32 {
@@ -702,12 +727,14 @@ impl Recognizer for HybridRecognizer {
     }
 
     fn recognize_strokes(&mut self, strokes: &[crate::ink::Stroke]) -> Result<String> {
-        if let Some(clf) = &self.digits {
-            if crate::digits::looks_like_single_glyph(strokes) {
-                let img = crate::digits::render_strokes_28(strokes);
-                let (digit, proba, _all) = clf.predict(&img);
-                if proba >= self.digit_threshold {
-                    return Ok(digit.to_string());
+        if self.digits_on {
+            if let Some(clf) = &self.digits {
+                if crate::digits::looks_like_single_glyph(strokes) {
+                    let img = crate::digits::render_strokes_28(strokes);
+                    let (digit, proba, _all) = clf.predict(&img);
+                    if proba >= self.digit_threshold {
+                        return Ok(digit.to_string());
+                    }
                 }
             }
         }
@@ -716,6 +743,18 @@ impl Recognizer for HybridRecognizer {
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.inner.last_input_image()
+    }
+
+    fn set_decode_options(&mut self, opts: &DecodeOptions) {
+        self.inner.set_decode_options(opts);
+    }
+
+    fn set_digits_active(&mut self, on: bool) {
+        self.digits_on = on;
+    }
+
+    fn set_word_seg_active(&mut self, on: bool) {
+        self.inner.set_word_seg_active(on);
     }
 }
 

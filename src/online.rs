@@ -208,6 +208,26 @@ impl Recognizer for OnlineRecognizer {
             Some(&self.last_feats)
         }
     }
+
+    fn set_decode_options(&mut self, opts: &DecodeOptions) {
+        let mut o = opts.clone();
+        // Garde le LM de caractères déjà construit (restreint au charset).
+        if o.char_lm.is_none() {
+            o.char_lm = self.opts.char_lm.clone();
+        }
+        ensure_char_lm(&mut o, &self.charset);
+        self.opts = o;
+        // Le fallback image reçoit les mêmes options.
+        self.inner.set_decode_options(opts);
+    }
+
+    fn set_digits_active(&mut self, on: bool) {
+        self.inner.set_digits_active(on);
+    }
+
+    fn set_word_seg_active(&mut self, on: bool) {
+        self.inner.set_word_seg_active(on);
+    }
 }
 
 #[cfg(test)]

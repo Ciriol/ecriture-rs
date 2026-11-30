@@ -249,6 +249,8 @@ pub struct WordSegRecognizer {
     /// Hauteur du rendu des strokes (2x `input_h` du CRNN, comme
     /// `CrnnRecognizer::recognize_strokes`).
     render_h: u32,
+    /// Segmentation activable/désactivable à chaud (graphe workflow du mode debug).
+    enabled: bool,
 }
 
 impl WordSegRecognizer {
@@ -257,6 +259,7 @@ impl WordSegRecognizer {
             inner,
             params: SegParams::default(),
             render_h,
+            enabled: true,
         }
     }
 
@@ -265,6 +268,7 @@ impl WordSegRecognizer {
             inner,
             params,
             render_h,
+            enabled: true,
         }
     }
 
@@ -290,10 +294,17 @@ impl WordSegRecognizer {
 
 impl Recognizer for WordSegRecognizer {
     fn recognize(&mut self, img: &GrayImage) -> Result<String> {
+        if !self.enabled {
+            return self.inner.recognize(img);
+        }
         self.recognize_words(img)
     }
 
     fn recognize_strokes(&mut self, strokes: &[Stroke]) -> Result<String> {
+        if !self.enabled {
+            // Segmentation désactivée (graphe workflow) : pipeline complet.
+            return self.inner.recognize_strokes(strokes);
+        }
         let img = crate::ink::render_to_image(strokes, self.render_h);
         let boxes = detect_in_image(&img, &self.params);
         if boxes.len() <= 1 {
@@ -315,6 +326,18 @@ impl Recognizer for WordSegRecognizer {
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.inner.last_input_image()
+    }
+
+    fn set_decode_options(&mut self, opts: &crate::recognizer::DecodeOptions) {
+        self.inner.set_decode_options(opts);
+    }
+
+    fn set_digits_active(&mut self, on: bool) {
+        self.inner.set_digits_active(on);
+    }
+
+    fn set_word_seg_active(&mut self, on: bool) {
+        self.enabled = on;
     }
 }
 

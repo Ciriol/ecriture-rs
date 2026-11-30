@@ -13,6 +13,9 @@ cuda = ["candle-core/cuda", "candle-nn/cuda"]
 [dependencies]
 eframe = { version = "0.37", features = ["serde", "glow"] }
 egui = { version = "0.37", features = ["serde"] }
+# Graphe de la chaîne de reconnaissance dans le mode debug (workflow) :
+# egui-snarl 0.13 est la seule version à dépendre d'egui 0.37 (notre version).
+egui-snarl = "0.13"
 candle-core = "0.11"
 image = "0.25"
 # Modèle de trajectoires (online) : lecture de .onnx en pur Rust (voir AGENTS.md :

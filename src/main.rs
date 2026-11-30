@@ -7,10 +7,13 @@ use anyhow::Context as _;
 use eframe::egui;
 use ecriture_rs::digits::DigitClassifier;
 use ecriture_rs::ink::{self, Point, Stroke};
+use ecriture_rs::pipeline::{PipelineState, Step};
 use ecriture_rs::recognizer::{
     CrnnRecognizer, DecodeOptions, DigitRecognizer, HybridRecognizer, MockRecognizer, Norm,
     Recognizer,
 };
+use egui_snarl::ui::{PinInfo, SnarlPin, SnarlViewer, SnarlWidget};
+use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use ecriture_rs::tablet::{self, TabletEvent};
 use ecriture_rs::wordseg::WordSegRecognizer;
 use ecriture_rs::{doctr, lexicon, model};
@@ -91,6 +94,11 @@ struct InkApp {
     recorder: Option<std::io::BufWriter<std::fs::File>>,
     /// Nombre de frames enregistrées (flush périodique du BufWriter).
     recorded_frames: u64,
+    /// Graphe workflow de la chaîne de reconnaissance (mode debug) : étapes
+    /// activables/désactivables, undo, trace E/S de chaque nœud.
+    pipeline: PipelineUi,
+    /// Fenêtre du graphe workflow ouverte ?
+    wf_open: bool,
 }
 
 /// Une ligne d'un fichier d'enregistrement d'input (JSONL) : soit une frame
@@ -100,6 +108,218 @@ struct InkApp {
 enum RecordedLine {
     Frame(egui::RawInput),
     Tablet(Vec<TabletEvent>),
+}
+
+/// Données d'un nœud du graphe workflow (mode debug) : l'étape de la chaîne
+/// et la dernière ligne de trace affichée dans le corps du nœud (E/S mesurées).
+struct NodeData {
+    step: Step,
+    info: String,
+}
+
+/// Graphe workflow (egui-snarl) + état du pipeline (étapes actives, undo).
+struct PipelineUi {
+    state: PipelineState,
+    snarl: Snarl<NodeData>,
+}
+
+/// Connecte la sortie `fo` du nœud `from` à l'entrée `ti` du nœud `to`.
+fn snarl_connect(snarl: &mut Snarl<NodeData>, from: NodeId, fo: usize, to: NodeId, ti: usize) {
+    snarl.connect(
+        OutPinId {
+            node: from,
+            output: fo,
+        },
+        InPinId {
+            node: to,
+            input: ti,
+        },
+    );
+}
+
+impl PipelineUi {
+    /// Construit le graphe de la chaîne de reconnaissance : Entrée → (Chiffres LR
+    /// | Rendu image → [Word-seg] → Modèle → Beam CTC ← LM caractères → Lexique FR
+    /// → Sortie), avec la branche chiffres qui rejoint directement la Sortie.
+    fn new(has_word_seg: bool) -> Self {
+        let mut snarl = Snarl::new();
+        let mk = |step: Step| NodeData {
+            step,
+            info: String::new(),
+        };
+        let input = snarl.insert_node(egui::pos2(40.0, 120.0), mk(Step::Input));
+        let digits = snarl.insert_node(egui::pos2(40.0, 300.0), mk(Step::Digits));
+        let render = snarl.insert_node(egui::pos2(230.0, 120.0), mk(Step::Render));
+        let wordseg = if has_word_seg {
+            Some(snarl.insert_node(egui::pos2(420.0, 120.0), mk(Step::WordSeg)))
+        } else {
+            None
+        };
+        let model_x = if has_word_seg { 610.0 } else { 420.0 };
+        let model = snarl.insert_node(egui::pos2(model_x, 120.0), mk(Step::Model));
+        let beam = snarl.insert_node(egui::pos2(model_x + 190.0, 120.0), mk(Step::BeamCtc));
+        let charlm = snarl.insert_node(egui::pos2(model_x + 190.0, 300.0), mk(Step::CharLm));
+        let lexicon = snarl.insert_node(egui::pos2(model_x + 380.0, 120.0), mk(Step::Lexicon));
+        let output = snarl.insert_node(egui::pos2(model_x + 570.0, 120.0), mk(Step::Output));
+
+        snarl_connect(&mut snarl, input, 0, render, 0);
+        snarl_connect(&mut snarl, input, 1, digits, 0);
+        match wordseg {
+            Some(ws) => {
+                snarl_connect(&mut snarl, render, 0, ws, 0);
+                snarl_connect(&mut snarl, ws, 0, model, 0);
+            }
+            None => snarl_connect(&mut snarl, render, 0, model, 0),
+        }
+        snarl_connect(&mut snarl, model, 0, beam, 0);
+        snarl_connect(&mut snarl, charlm, 0, beam, 1);
+        snarl_connect(&mut snarl, beam, 0, lexicon, 0);
+        snarl_connect(&mut snarl, lexicon, 0, output, 0);
+        snarl_connect(&mut snarl, digits, 0, output, 1);
+
+        Self {
+            state: PipelineState::new(has_word_seg),
+            snarl,
+        }
+    }
+}
+
+/// Couleur de pin selon le type de donnée qui transite.
+fn pin_color(step: Step) -> egui::Color32 {
+    match step {
+        Step::Input | Step::Render => egui::Color32::from_rgb(0x40, 0x70, 0xff),
+        Step::Digits => egui::Color32::from_rgb(0xb0, 0x60, 0x00),
+        Step::WordSeg => egui::Color32::from_rgb(0x00, 0x90, 0x90),
+        Step::Model => egui::Color32::from_rgb(0xb0, 0x00, 0xb0),
+        Step::BeamCtc => egui::Color32::from_rgb(0xb0, 0x00, 0x00),
+        Step::CharLm | Step::Lexicon => egui::Color32::from_rgb(0x00, 0x80, 0x00),
+        Step::Output => egui::Color32::from_rgb(0x60, 0x60, 0x60),
+    }
+}
+
+/// Viewer egui-snarl du workflow : header = case activer/désactiver + titre,
+/// pins = descripteurs d'E/S, body = dernière trace du nœud, menu clic droit.
+struct WorkflowViewer<'a> {
+    state: &'a mut PipelineState,
+}
+
+impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
+    fn title(&mut self, node: &NodeData) -> String {
+        node.step.label().to_string()
+    }
+
+    fn inputs(&mut self, node: &NodeData) -> usize {
+        match node.step {
+            Step::Input => 0,
+            Step::BeamCtc => 2, // logits du modèle + LM caractères
+            Step::Output => 2,  // lexique + branche chiffres
+            _ => 1,
+        }
+    }
+
+    fn outputs(&mut self, node: &NodeData) -> usize {
+        match node.step {
+            Step::Input => 2, // rendu image + branche chiffres
+            Step::Output => 0,
+            _ => 1,
+        }
+    }
+
+    fn show_input(
+        &mut self,
+        pin: &InPin,
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeData>,
+    ) -> impl SnarlPin + 'static {
+        let step = snarl[pin.id.node].step;
+        ui.label(egui::RichText::new(step.input_desc()).small().monospace());
+        PinInfo::circle().with_fill(pin_color(step))
+    }
+
+    fn show_output(
+        &mut self,
+        pin: &OutPin,
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeData>,
+    ) -> impl SnarlPin + 'static {
+        let step = snarl[pin.id.node].step;
+        ui.label(egui::RichText::new(step.output_desc()).small().monospace());
+        PinInfo::circle().with_fill(pin_color(step))
+    }
+
+    fn has_body(&mut self, _node: &NodeData) -> bool {
+        true
+    }
+
+    fn show_body(
+        &mut self,
+        node: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeData>,
+    ) {
+        let step = snarl[node].step;
+        let info = snarl[node].info.clone();
+        let enabled = self.state.is_enabled(step);
+        let color = if enabled {
+            egui::Color32::GRAY
+        } else {
+            egui::Color32::DARK_RED
+        };
+        let text = if info.is_empty() { "…" } else { info.as_str() };
+        ui.label(egui::RichText::new(text).small().monospace().color(color));
+    }
+
+    fn show_header(
+        &mut self,
+        node: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeData>,
+    ) {
+        let step = snarl[node].step;
+        let toggleable = step.toggleable() && (step != Step::WordSeg || self.state.has_word_seg);
+        ui.horizontal(|ui| {
+            if toggleable {
+                let mut on = self.state.is_enabled(step);
+                if ui.checkbox(&mut on, "").changed() && on != self.state.is_enabled(step) {
+                    self.state.toggle(step);
+                }
+            }
+            let mut t = egui::RichText::new(step.label()).strong();
+            if toggleable && !self.state.is_enabled(step) {
+                t = t.color(egui::Color32::DARK_RED);
+            }
+            ui.label(t);
+        });
+    }
+
+    fn has_node_menu(&mut self, node: &NodeData) -> bool {
+        node.step.toggleable() && (node.step != Step::WordSeg || self.state.has_word_seg)
+    }
+
+    fn show_node_menu(
+        &mut self,
+        node: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<NodeData>,
+    ) {
+        let step = snarl[node].step;
+        let on = self.state.is_enabled(step);
+        let label = if on {
+            "Désactiver cette étape"
+        } else {
+            "Activer cette étape"
+        };
+        if ui.button(label).clicked() {
+            self.state.toggle(step);
+            ui.close();
+        }
+    }
 }
 
 impl InkApp {
@@ -151,6 +371,7 @@ impl InkApp {
         decode_opts: DecodeOptions,
         tablet_rx: Option<Receiver<TabletEvent>>,
     ) -> Self {
+        let has_word_seg = cfg.word_seg;
         Self {
             strokes: Vec::new(),
             current: None,
@@ -184,6 +405,8 @@ impl InkApp {
             export_status: String::new(),
             recorder: None,
             recorded_frames: 0,
+            pipeline: PipelineUi::new(has_word_seg),
+            wf_open: false,
         }
     }
 
@@ -345,6 +568,9 @@ impl InkApp {
         self.recognizer = rec;
         self.model_desc = desc;
         self.online_model = online;
+        // Le nouveau reconnaisseur récupère l'état courant du pipeline
+        // (étapes activables/désactivables du graphe workflow).
+        self.apply_pipeline_options();
         if self.strokes.len() > self.finalized {
             self.recognize_window();
         } else if !self.strokes.is_empty() {
@@ -633,6 +859,107 @@ impl InkApp {
                 .recognizer
                 .last_input_features()
                 .map(|f| f.to_vec());
+            self.update_pipeline_trace();
+        }
+    }
+
+    /// Propage l'état du pipeline (étapes actives) au reconnaisseur **à chaud** :
+    /// options de décodage effectives, chiffres LR, word-seg.
+    fn apply_pipeline_options(&mut self) {
+        let opts = self.pipeline.state.effective_decode_options(&self.decode_opts);
+        self.recognizer.set_decode_options(&opts);
+        self.recognizer
+            .set_digits_active(self.pipeline.state.is_enabled(Step::Digits));
+        self.recognizer
+            .set_word_seg_active(self.pipeline.state.is_enabled(Step::WordSeg));
+    }
+
+    /// Appelé quand une étape est basculée dans le graphe workflow : propage au
+    /// reconnaisseur puis re-reconnaît pour rafraîchir le texte et la trace.
+    fn apply_pipeline_changes(&mut self) {
+        self.apply_pipeline_options();
+        if !self.strokes.is_empty() {
+            if self.finalized == self.strokes.len() {
+                // Tout était figé : on re-reconnaît tout et on remplace `result`.
+                match self.recognizer.recognize_strokes(&self.strokes) {
+                    Ok(t) => self.result = t,
+                    Err(e) => self.result = format!("erreur: {e:#}"),
+                }
+                self.update_debug();
+            } else {
+                // Fenêtre glissante en cours : on re-reconnaît les strokes pending.
+                self.recognize_window();
+            }
+        }
+        self.update_pipeline_trace();
+        self.sync_export_label();
+    }
+
+    /// Rafraîchit les lignes de trace affichées dans le corps des nœuds du
+    /// graphe workflow (dernières E/S mesurées à la dernière reconnaissance).
+    fn update_pipeline_trace(&mut self) {
+        let n_strokes = self.strokes.len() + usize::from(self.current.is_some());
+        let img = self
+            .debug_img
+            .as_ref()
+            .map(|ci| format!("{}×{}", ci.width(), ci.height()));
+        let feats_t = self.debug_feats.as_ref().map(|f| f.len() / ink::FEATURE_F);
+        let eff = self.pipeline.state.effective_decode_options(&self.decode_opts);
+        let model_in = if self.online_model.is_some() {
+            match feats_t {
+                Some(t) => format!("features [1,{t},8]"),
+                None => "features [1,T,8]".to_string(),
+            }
+        } else {
+            img.clone().unwrap_or_else(|| "—".to_string())
+        };
+        let model_label = self
+            .online_model
+            .clone()
+            .unwrap_or_else(|| self.model_desc.clone());
+        let mut out_text = self.result.clone();
+        if !self.pending_text.is_empty() {
+            if !out_text.is_empty() {
+                out_text.push(' ');
+            }
+            out_text.push_str(&self.pending_text);
+        }
+        let mut out_short: String = out_text.chars().take(48).collect();
+        if out_text.chars().count() > 48 {
+            out_short.push('…');
+        }
+        let en_digits = self.pipeline.state.is_enabled(Step::Digits);
+        let en_wordseg = self.pipeline.state.is_enabled(Step::WordSeg);
+        let threshold = self.cfg.digits_threshold;
+        for node in self.pipeline.snarl.nodes_mut() {
+            node.info = match node.step {
+                Step::Input => format!("{n_strokes} strokes"),
+                Step::Digits => format!(
+                    "seuil {threshold:.2} — {}",
+                    if en_digits { "actif" } else { "désactivé" }
+                ),
+                Step::Render => img.clone().unwrap_or_else(|| "—".to_string()),
+                Step::WordSeg => {
+                    if en_wordseg {
+                        "actif".to_string()
+                    } else {
+                        "désactivé".to_string()
+                    }
+                }
+                Step::Model => format!("{model_label} · in: {model_in}"),
+                Step::BeamCtc => format!("beam={} · nbest={}", eff.beam_size, eff.nbest),
+                Step::CharLm => format!("poids {:.2}", eff.char_lm_weight),
+                Step::Lexicon => format!(
+                    "poids {:.2} · {}",
+                    eff.lm_weight,
+                    if eff.lexicon.is_some() {
+                        "lexique FR"
+                    } else {
+                        "sans lexique"
+                    }
+                ),
+                Step::Output => out_short.clone(),
+            };
         }
     }
 }
@@ -699,7 +1026,13 @@ impl InkApp {
                     );
                 }
                 ui.label(format!("{} strokes", self.strokes.len()));
-                ui.checkbox(&mut self.debug, "debug");
+                if ui.checkbox(&mut self.debug, "debug").changed() && self.debug {
+                    // Le mode debug ouvre aussi le graphe workflow.
+                    self.wf_open = true;
+                }
+                if self.debug {
+                    ui.checkbox(&mut self.wf_open, "workflow");
+                }
                 // Le sélecteur de modèle est en bas à gauche (panneau résultat).
             });
         });
@@ -903,6 +1236,53 @@ impl InkApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
 
+        // Mode debug : fenêtre du graphe workflow — la chaîne de reconnaissance
+        // en nœuds (E/S de chaque étape), étapes activables/désactivables
+        // (case du header ou clic droit), annulation par Ctrl+Z / bouton.
+        if self.debug && self.wf_open {
+            let mut open = self.wf_open;
+            egui::Window::new("Workflow de reconnaissance")
+                .open(&mut open)
+                .default_size([680.0, 430.0])
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        let n = self.pipeline.state.undo_len();
+                        if ui
+                            .add_enabled(n > 0, egui::Button::new(format!("Annuler ({n})")))
+                            .clicked()
+                        {
+                            self.pipeline.state.undo();
+                        }
+                        if ui.button("Tout réactiver").clicked() {
+                            for s in Step::ALL {
+                                if s.toggleable() && !self.pipeline.state.is_enabled(s) {
+                                    self.pipeline.state.toggle(s);
+                                }
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver",
+                            )
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
+                    ui.separator();
+                    let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
+                    let PipelineUi { state, snarl } = &mut self.pipeline;
+                    SnarlWidget::new().show(snarl, &mut WorkflowViewer { state }, ui);
+                    if ctrl_z {
+                        state.undo();
+                    }
+                });
+            self.wf_open = open;
+        }
+        // Une étape a été basculée/annulée dans le graphe : on propage au
+        // reconnaisseur et on re-reconnaît pour rafraîchir la trace.
+        if self.pipeline.state.take_changed() {
+            self.apply_pipeline_changes();
+        }
     }
 }
 
@@ -1922,6 +2302,60 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_ui_construit_le_graphe_complet() {
+        // Sans --word-seg : 8 nœuds, 8 wires (Entrée→Rendu→Modèle→Beam→Lexique→Sortie,
+        // Entrée→Chiffres→Sortie, LM→Beam).
+        let p = PipelineUi::new(false);
+        assert_eq!(p.snarl.node_ids().count(), 8);
+        assert_eq!(p.snarl.wires().count(), 8);
+        assert!(!p.state.has_word_seg);
+        // Avec --word-seg : 9 nœuds, 9 wires (Rendu→Word-seg→Modèle en plus).
+        let p = PipelineUi::new(true);
+        assert_eq!(p.snarl.node_ids().count(), 9);
+        assert_eq!(p.snarl.wires().count(), 9);
+        assert!(p.state.has_word_seg);
+    }
+
+    #[test]
+    fn workflow_debug_fenetre_toggle_et_undo_ne_paniquent_pas() {
+        let ctx = egui::Context::default();
+        let mut app = app_test();
+        app.debug = true;
+        app.wf_open = true;
+        // Deux frames avec un tracé souris : la fenêtre workflow (snarl) est
+        // rendue à chaque frame sans panique.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
+                ptr_button(egui::pos2(400.0, 300.0), true),
+            ],
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(450.0, 320.0)),
+                ptr_button(egui::pos2(450.0, 320.0), false),
+            ],
+        );
+        run_frame(&mut app, &ctx, vec![]);
+        // Bascule d'une étape (comme la case du nœud dans le graphe) puis
+        // application à chaud : re-reconnaissance sans panique.
+        assert!(app.pipeline.state.toggle(Step::BeamCtc).is_some());
+        assert!(app.pipeline.state.take_changed());
+        app.apply_pipeline_changes();
+        assert!(!app.pipeline.state.is_enabled(Step::BeamCtc));
+        // Undo restaure l'étape.
+        assert!(app.pipeline.state.undo().is_some());
+        assert!(app.pipeline.state.is_enabled(Step::BeamCtc));
+        // La trace des nœuds a été remplie (ex. nœud Entrée : « 1 strokes »).
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.pipeline.snarl.nodes().any(|n| !n.info.is_empty()));
+    }
 
     #[test]
     fn choix_modeles_inclut_repos_connus_et_source_initiale() {

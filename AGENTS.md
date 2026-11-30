@@ -31,6 +31,7 @@ cargo run --release --bin uinput-pilot -- ...      # pilote /dev/uinput (record/
 - `src/lib.rs` + modules — pipeline de reconnaissance :
   `ink.rs` (strokes → image), `model.rs` / `pylaia.rs` / `doctr.rs` (backends CRNN-CTC, poids `.pth` chargés via `pthrs`),
   `online.rs` (modèle de trajectoires `.onnx` lu via rten, pur Rust),
+  `pipeline.rs` (chaîne de reconnaissance en étapes activables/désactivables + undo, graphe egui-snarl du mode debug),
   `recognizer.rs` (beam search CTC N-best + rescoring), `charlm.rs` + `lexicon.rs` (LM de caractères + lexique FR embarqué),
   `digits.rs` (classifieur de chiffres isolés, LR softmax MNIST embarquée), `tablet.rs` (stylet evdev),
   `wordseg.rs` (segmentation de la ligne en mots, scale-space inspiré de githubharald/WordDetector, mode `--word-seg`),

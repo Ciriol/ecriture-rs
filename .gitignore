@@ -1,3 +1,4 @@
 /target
 /tools/export-model/
 __pycache__/
+e2e-artifacts/

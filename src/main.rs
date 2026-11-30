@@ -999,6 +999,16 @@ impl InkApp {
         egui::Panel::top("bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("ecriture-rs");
+                // Cases debug/workflow AVANT les boutons : plus faciles à cibler
+                // dans les tests E2E (wayland-mcp, voir tools/e2e-wayland) —
+                // ce sont les premiers widgets après le titre.
+                if ui.checkbox(&mut self.debug, "debug").changed() && self.debug {
+                    // Le mode debug ouvre aussi le graphe workflow.
+                    self.wf_open = true;
+                }
+                if self.debug {
+                    ui.checkbox(&mut self.wf_open, "workflow");
+                }
                 if ui.button("Reconnaître").clicked() {
                     self.recognize_all();
                 }
@@ -1026,13 +1036,6 @@ impl InkApp {
                     );
                 }
                 ui.label(format!("{} strokes", self.strokes.len()));
-                if ui.checkbox(&mut self.debug, "debug").changed() && self.debug {
-                    // Le mode debug ouvre aussi le graphe workflow.
-                    self.wf_open = true;
-                }
-                if self.debug {
-                    ui.checkbox(&mut self.wf_open, "workflow");
-                }
                 // Le sélecteur de modèle est en bas à gauche (panneau résultat).
             });
         });

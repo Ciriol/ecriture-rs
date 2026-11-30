@@ -121,6 +121,10 @@ struct NodeData {
 struct PipelineUi {
     state: PipelineState,
     snarl: Snarl<NodeData>,
+    /// Label du backend actif (modèle online rten ou CRNN image), affiché dans
+    /// le titre du nœud « Modèle » : reflète en temps réel le choix du menu
+    /// des modèles (voir `InkApp::current_model_label`).
+    model_label: String,
 }
 
 /// Connecte la sortie `fo` du nœud `from` à l'entrée `ti` du nœud `to`.
@@ -180,7 +184,28 @@ impl PipelineUi {
         Self {
             state: PipelineState::new(has_word_seg),
             snarl,
+            model_label: String::new(),
         }
+    }
+
+    /// Met à jour le label du backend affiché sur le nœud « Modèle ».
+    fn set_model_label(&mut self, label: impl Into<String>) {
+        self.model_label = label.into();
+    }
+}
+
+/// Titre du nœud « Modèle » du graphe : nom de l'étape + backend actif
+/// (tronqué pour tenir dans le header du nœud).
+fn model_node_title(model_label: &str) -> String {
+    let l = model_label.trim();
+    if l.is_empty() {
+        return Step::Model.label().to_string();
+    }
+    let short: String = l.chars().take(48).collect();
+    if l.chars().count() > 48 {
+        format!("{} · {short}…", Step::Model.label())
+    } else {
+        format!("{} · {l}", Step::Model.label())
     }
 }
 
@@ -201,11 +226,17 @@ fn pin_color(step: Step) -> egui::Color32 {
 /// pins = descripteurs d'E/S, body = dernière trace du nœud, menu clic droit.
 struct WorkflowViewer<'a> {
     state: &'a mut PipelineState,
+    /// Backend actif, affiché dans le titre du nœud « Modèle ».
+    model_label: &'a str,
 }
 
 impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
     fn title(&mut self, node: &NodeData) -> String {
-        node.step.label().to_string()
+        if node.step == Step::Model {
+            model_node_title(self.model_label)
+        } else {
+            node.step.label().to_string()
+        }
     }
 
     fn inputs(&mut self, node: &NodeData) -> usize {
@@ -288,7 +319,14 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
                     self.state.toggle(step);
                 }
             }
-            let mut t = egui::RichText::new(step.label()).strong();
+            // egui-snarl : quand show_header est implémenté, c'est lui qui rend
+            // le header (title() n'est plus affiché) → le nœud « Modèle » y
+            // montre le backend actif (choix du menu des modèles).
+            let mut t = if step == Step::Model {
+                egui::RichText::new(model_node_title(self.model_label)).strong()
+            } else {
+                egui::RichText::new(step.label()).strong()
+            };
             if toggleable && !self.state.is_enabled(step) {
                 t = t.color(egui::Color32::DARK_RED);
             }
@@ -348,6 +386,8 @@ impl InkApp {
             Some(rx),
         );
         app.online_model = online_model;
+        // Label initial du backend sur le nœud « Modèle » du graphe workflow.
+        app.pipeline.set_model_label(app.current_model_label());
         // --record-input : enregistre chaque frame dans un fichier JSONL.
         app.recorder = cfg.record_input.as_ref().map(|p| {
             let f = std::fs::File::create(p).unwrap_or_else(|e| {
@@ -487,6 +527,8 @@ impl InkApp {
         self.model_loading = true;
         self.model_desc = format!("chargement de {} ...", src.label());
         self.online_model = None;
+        // Le graphe workflow affiche « chargement… » sur le nœud « Modèle ».
+        self.pipeline.set_model_label(self.current_model_label());
         std::thread::spawn(move || {
             let device = candle_core::Device::Cpu;
             let (rec, desc, online) = build_recognizer(&src, &cfg, opts, &device);
@@ -559,6 +601,19 @@ impl InkApp {
         });
     }
 
+    /// Label compact de la pile de modèles active (backend online rten ou
+    /// CRNN image), affiché dans le titre du nœud « Modèle » du graphe
+    /// workflow : reflète le choix du menu des modèles en temps réel.
+    fn current_model_label(&self) -> String {
+        if self.model_loading {
+            return "chargement…".to_string();
+        }
+        match &self.online_model {
+            Some(o) => format!("online rten · {o}"),
+            None => self.model_sources[self.model_index].menu_label(),
+        }
+    }
+
     /// Bascule sur le modèle reçu de l'arrière-plan et re-reconnaît ce qui
     /// est à l'écran avec le nouveau modèle.
     fn apply_loaded_model(&mut self, rec: Box<dyn Recognizer>, desc: String, online: Option<String>) {
@@ -576,6 +631,9 @@ impl InkApp {
         } else if !self.strokes.is_empty() {
             self.recognize_all();
         }
+        // Le graphe workflow reflète le nouveau backend immédiatement, même
+        // sans aucun stroke à re-reconnaître.
+        self.update_pipeline_trace();
     }
 
     /// Ajoute un point au stroke en cours (coordonnées relatives au canvas).
@@ -898,6 +956,8 @@ impl InkApp {
     /// Rafraîchit les lignes de trace affichées dans le corps des nœuds du
     /// graphe workflow (dernières E/S mesurées à la dernière reconnaissance).
     fn update_pipeline_trace(&mut self) {
+        // Le titre du nœud « Modèle » suit le backend actif (menu des modèles).
+        self.pipeline.set_model_label(self.current_model_label());
         let n_strokes = self.strokes.len() + usize::from(self.current.is_some());
         let img = self
             .debug_img
@@ -1039,6 +1099,63 @@ impl InkApp {
                 // Le sélecteur de modèle est en bas à gauche (panneau résultat).
             });
         });
+
+        // Mode debug + case « workflow » : panneau du graphe de la chaîne de
+        // reconnaissance, intégré DANS l'application, sous la barre haute
+        // (debug / Reconnaître / Exporter…) — pas une fenêtre flottante.
+        // Chaîne en nœuds (E/S de chaque étape), étapes activables/désactivables
+        // (case du header ou clic droit), annulation par Ctrl+Z / bouton.
+        if self.debug && self.wf_open {
+            egui::Panel::top("workflow")
+                .resizable(true)
+                .default_size(380.0)
+                .min_size(160.0)
+                .max_size(640.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let n = self.pipeline.state.undo_len();
+                        if ui
+                            .add_enabled(n > 0, egui::Button::new(format!("Annuler ({n})")))
+                            .clicked()
+                        {
+                            self.pipeline.state.undo();
+                        }
+                        if ui.button("Tout réactiver").clicked() {
+                            for s in Step::ALL {
+                                if s.toggleable() && !self.pipeline.state.is_enabled(s) {
+                                    self.pipeline.state.toggle(s);
+                                }
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver",
+                            )
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
+                    ui.separator();
+                    let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
+                    let PipelineUi {
+                        state,
+                        snarl,
+                        model_label,
+                    } = &mut self.pipeline;
+                    let model_label = model_label.clone();
+                    SnarlWidget::new().show(
+                        snarl,
+                        &mut WorkflowViewer {
+                            state,
+                            model_label: &model_label,
+                        },
+                        ui,
+                    );
+                    if ctrl_z {
+                        state.undo();
+                    }
+                });
+        }
 
         // Panneau du texte reconnu : redimensionnable (tirer la bordure du
         // haut), taille par défaut generous, texte en grand (28 pt).
@@ -1239,48 +1356,6 @@ impl InkApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        // Mode debug : fenêtre du graphe workflow — la chaîne de reconnaissance
-        // en nœuds (E/S de chaque étape), étapes activables/désactivables
-        // (case du header ou clic droit), annulation par Ctrl+Z / bouton.
-        if self.debug && self.wf_open {
-            let mut open = self.wf_open;
-            egui::Window::new("Workflow de reconnaissance")
-                .open(&mut open)
-                .default_size([680.0, 430.0])
-                .show(ui.ctx(), |ui| {
-                    ui.horizontal(|ui| {
-                        let n = self.pipeline.state.undo_len();
-                        if ui
-                            .add_enabled(n > 0, egui::Button::new(format!("Annuler ({n})")))
-                            .clicked()
-                        {
-                            self.pipeline.state.undo();
-                        }
-                        if ui.button("Tout réactiver").clicked() {
-                            for s in Step::ALL {
-                                if s.toggleable() && !self.pipeline.state.is_enabled(s) {
-                                    self.pipeline.state.toggle(s);
-                                }
-                            }
-                        }
-                        ui.label(
-                            egui::RichText::new(
-                                "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver",
-                            )
-                            .small()
-                            .color(egui::Color32::GRAY),
-                        );
-                    });
-                    ui.separator();
-                    let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
-                    let PipelineUi { state, snarl } = &mut self.pipeline;
-                    SnarlWidget::new().show(snarl, &mut WorkflowViewer { state }, ui);
-                    if ctrl_z {
-                        state.undo();
-                    }
-                });
-            self.wf_open = open;
-        }
         // Une étape a été basculée/annulée dans le graphe : on propage au
         // reconnaisseur et on re-reconnaît pour rafraîchir la trace.
         if self.pipeline.state.take_changed() {
@@ -2322,13 +2397,13 @@ mod tests {
     }
 
     #[test]
-    fn workflow_debug_fenetre_toggle_et_undo_ne_paniquent_pas() {
+    fn workflow_debug_panneau_toggle_et_undo_ne_paniquent_pas() {
         let ctx = egui::Context::default();
         let mut app = app_test();
         app.debug = true;
         app.wf_open = true;
-        // Deux frames avec un tracé souris : la fenêtre workflow (snarl) est
-        // rendue à chaque frame sans panique.
+        // Deux frames avec un tracé souris : le panneau workflow (snarl, sous
+        // la barre haute) est rendu à chaque frame sans panique.
         run_frame(
             &mut app,
             &ctx,
@@ -2358,6 +2433,54 @@ mod tests {
         // La trace des nœuds a été remplie (ex. nœud Entrée : « 1 strokes »).
         run_frame(&mut app, &ctx, vec![]);
         assert!(app.pipeline.snarl.nodes().any(|n| !n.info.is_empty()));
+    }
+
+    #[test]
+    fn titre_noeud_modele_reflete_le_backend_actif() {
+        // Sans label : titre par défaut.
+        assert_eq!(model_node_title(""), "Modèle");
+        // Backend online rten : le titre du nœud le montre.
+        let t = model_node_title("online rten · model.onnx (embarqué)");
+        assert!(t.starts_with("Modèle · "), "t={t}");
+        assert!(t.contains("model.onnx (embarqué)"), "t={t}");
+        // Label long tronqué à 48 caractères + « … ».
+        let t = model_node_title(&"x".repeat(100));
+        assert!(t.ends_with('…'), "t={t}");
+        assert!(t.chars().count() <= "Modèle · ".chars().count() + 48 + 1, "t={t}");
+    }
+
+    #[test]
+    fn changement_de_backend_met_a_jour_le_graphe_workflow() {
+        let mut app = app_test();
+        // Backend online rten actif (comme après chargement du .onnx embarqué).
+        app.apply_loaded_model(
+            Box::new(MockRecognizer),
+            "mock · online rten model.onnx".to_string(),
+            Some("model.onnx (embarqué)".to_string()),
+        );
+        assert!(
+            app.pipeline.model_label.contains("online rten")
+                && app.pipeline.model_label.contains("model.onnx"),
+            "label={}",
+            app.pipeline.model_label
+        );
+        // Le nœud « Modèle » du graphe a une trace remplie avec ce label, même
+        // sans aucun stroke à l'écran.
+        let infos: Vec<String> = app.pipeline.snarl.nodes().map(|n| n.info.clone()).collect();
+        assert!(
+            infos.iter().any(|i| i.contains("model.onnx")),
+            "infos={infos:?}"
+        );
+        // Retour à un backend image seul : le label du nœud suit le menu.
+        app.apply_loaded_model(Box::new(MockRecognizer), "mock image".to_string(), None);
+        assert_eq!(
+            app.pipeline.model_label,
+            app.model_sources[app.model_index].menu_label()
+        );
+        // Pendant un chargement, le graphe affiche « chargement… ».
+        app.model_loading = true;
+        app.pipeline.set_model_label(app.current_model_label());
+        assert_eq!(app.pipeline.model_label, "chargement…");
     }
 
     #[test]

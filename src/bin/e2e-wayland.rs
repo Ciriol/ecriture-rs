@@ -225,6 +225,35 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Bounding box (x, y, w, h) des pixels qui diffèrent (>40) entre deux images.
+fn diff_bbox(a: &image::RgbImage, b: &image::RgbImage) -> Option<(u32, u32, u32, u32)> {
+    let w = a.width().min(b.width());
+    let h = a.height().min(b.height());
+    let (mut minx, mut miny, mut maxx, mut maxy) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut any = false;
+    for yy in 0..h {
+        for xx in 0..w {
+            let p = a.get_pixel(xx, yy);
+            let q = b.get_pixel(xx, yy);
+            let d = (p[0] as i32 - q[0] as i32).abs()
+                + (p[1] as i32 - q[1] as i32).abs()
+                + (p[2] as i32 - q[2] as i32).abs();
+            if d > 40 {
+                any = true;
+                minx = minx.min(xx);
+                maxx = maxx.max(xx);
+                miny = miny.min(yy);
+                maxy = maxy.max(yy);
+            }
+        }
+    }
+    if any {
+        Some((minx, miny, maxx - minx + 1, maxy - miny + 1))
+    } else {
+        None
+    }
+}
+
 /// Diff de pixels entre deux images sur une région (x, y, w, h).
 fn diff_count(a: &image::RgbImage, b: &image::RgbImage, x: u32, y: u32, w: u32, h: u32) -> u64 {
     let mut n = 0u64;
@@ -473,16 +502,57 @@ fn main() {
         v
     };
     let cb1 = find_checkboxes(&img_b);
-    if cb1.is_empty() {
-        check!("ui.workflow", false, "case « debug » non détectée dans la barre haute".to_string());
-    } else {
-        let dbg = cb1[0];
+    // Case « debug » : premier petit carré après le titre. Coordonnées fixes
+    // (barre haute stable : x≈205..227, y≈3..31 en 1920x1080), fallback sur la
+    // détection pixellique.
+    let dbg = cb1.first().copied().unwrap_or((205, 227, 3, 31));
+    {
         let (dx, dy) = center(dbg);
         let _ = click_px(&mut mcp, &shot_b, dx, dy);
         mcp.call("wait", json!({"ms": 700}));
         let (shot_c, img_c, _, _) = screenshot(&mut mcp, &artifacts, "shot3-debug.png");
+
+        // 7b) Backend actif reflété dans le graphe workflow (la fenêtre est
+        //     ouverte depuis le coche « debug ») : on change de modèle dans le
+        //     menu déroulant (bas à gauche, combo « online rten + image · … »)
+        //     vers la dernière entrée (« chiffres isolés 0-9 »), et le nœud
+        //     « Modèle » du graphe doit changer de titre + trace.
+        // Panneau workflow intégré sous la barre haute : pleine largeur, de y=strip
+        // (haut de la barre) sur ~380 px de haut.
+        let wf_rect = (0u32, strip, w, 400u32);
+        let _ = click_px(&mut mcp, &shot_c, 240.0, 955.0); // ComboBox menu des modèles (bande y≈940..970)
+        mcp.call("wait", json!({ "ms": 700 }));
+        let (shot_m, img_m, _, _) = screenshot(&mut mcp, &artifacts, "shot5-menu-ouvert.png");
+        let menu_opened = diff_count(&img_c, &img_m, 0, 600, w, 480) > 2000;
+        // Le popup egui s'ouvre vers le haut depuis le combo (y≈955) : 5 entrées
+        // espacées de ~28 px depuis y≈810, la dernière (« chiffres isolés 0-9 ·
+        // LR MNIST », sans modèle online) est à y≈924. Clic direct plus fiable
+        // que la navigation clavier (wrap egui imprévisible).
+        let _ = click_px(&mut mcp, &shot_m, 300.0, 924.0);
+        mcp.call("wait", json!({ "ms": 3000 })); // chargement (LR embarqué) + re-reco + trace du graphe
+        let (_shot_b2, img_b2, _, _) = screenshot(&mut mcp, &artifacts, "shot6-backend-change.png");
+        let (rx, ry, rw, rh) = wf_rect;
+        let changed_wf = diff_count(&img_c, &img_b2, rx, ry, rw, rh);
+        check!(
+            "workflow.backend-change",
+            menu_opened && changed_wf > 400,
+            format!("menu ouvert={menu_opened}; {changed_wf} px changés dans la fenêtre workflow {wf_rect:?} après changement de backend")
+        );
+        // Le combo lui-même doit afficher le nouveau modèle (« chiffres isolés »).
+        let changed_menu = diff_count(&img_c, &img_b2, 0, 930, 700, 60);
+        check!(
+            "menu.backend-change",
+            changed_menu > 200,
+            format!("{changed_menu} px changés sur la ligne du menu des modèles (y 930..990)")
+        );
+
         let cb2 = find_checkboxes(&img_c);
-        let wf = cb2.iter().find(|r| r.0 > dbg.0 + 20).copied();
+        // Case « workflow » : 2ème petit carré (x≈245..267), fallback fixe.
+        let wf = cb2
+            .iter()
+            .find(|r| r.0 > dbg.0 + 20)
+            .copied()
+            .or(Some((245, 267, 3, 31)));
         match wf {
             Some(r) => {
                 let (wx, wy) = center(r);

@@ -74,6 +74,9 @@ struct InkApp {
     /// Modèle de trajectoires (online rten) actif, affiché dans l'UI :
     /// `Some("model.onnx (embarqué|cache|custom)")` si chargé, None sinon.
     online_model: Option<String>,
+    /// Backend de reconnaissance actif (online rten / CRNN image / chiffres
+    /// isolés) : détermine les phases actives du graphe workflow.
+    backend: BackendKind,
     /// Un chargement de modèle est en cours en arrière-plan.
     model_loading: bool,
     /// Réception du reconnaisseur chargé en arrière-plan (bascule à chaud).
@@ -209,10 +212,70 @@ fn model_node_title(model_label: &str) -> String {
     }
 }
 
-/// Couleur de pin selon le type de donnée qui transite.
-fn pin_color(step: Step) -> egui::Color32 {
+/// Backend de reconnaissance actif — détermine quelles phases du graphe
+/// participent réellement au flux (vérifié contre `online.rs` / `recognizer.rs`) :
+/// - `Online` : `OnlineRecognizer::recognize_strokes` = `ink::strokes_to_features`
+///   `[1,T,8]` → modèle rten → logits. **Pas de rendu image** (l'image n'est
+///   rendue que par le fallback `inner` en cas d'erreur).
+/// - `Image` : `CrnnRecognizer` = `ink::render_to_image` → prétraitement
+///   (bbox 75 %, resize bilinéaire, normalisation) → CRNN candle → logits.
+/// - `Digits` : `DigitRecognizer` = `render_strokes_28` (image 28×28) → LR
+///   softmax → chiffre ; les nœuds image/CTC sont hors pile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackendKind {
+    Online,
+    Image,
+    Digits,
+}
+
+/// Titre du nœud de prétraitement selon le backend : avec le modèle online
+/// rten, on travaille sur les **trajectoires** (features), pas sur une image.
+fn preproc_title(online: bool) -> &'static str {
+    if online {
+        "Features [1,T,8]"
+    } else {
+        "Rendu image"
+    }
+}
+
+/// Descripteur de la sortie du nœud de prétraitement selon le backend.
+fn preproc_out_desc(online: bool) -> &'static str {
+    if online {
+        "features [1,T,8]"
+    } else {
+        "image H×W"
+    }
+}
+
+/// Une étape est hors pile (grisée dans le graphe) quand elle ne participe pas
+/// au backend actif : backend « chiffres isolés » = LR 28×28 seul (pas de
+/// rendu ligne / CRNN / CTC) ; sinon la branche chiffres n'existe que si le
+/// classifieur LR est dans la pile (HybridRecognizer, « +chiffres LR » dans la
+/// description du modèle).
+fn step_inactive_for_backend(s: Step, backend: BackendKind, digits_in_pile: bool) -> bool {
+    match backend {
+        BackendKind::Digits => matches!(
+            s,
+            Step::Render | Step::Model | Step::BeamCtc | Step::CharLm | Step::Lexicon
+        ),
+        BackendKind::Online | BackendKind::Image => s == Step::Digits && !digits_in_pile,
+    }
+}
+
+/// Couleur de pin selon le type de donnée qui transite. Le nœud de
+/// prétraitement change de couleur selon le backend : bleu = image, violet =
+/// features de trajectoires (online rten).
+fn pin_color(step: Step, online: bool) -> egui::Color32 {
+    if step == Step::Render {
+        return if online {
+            egui::Color32::from_rgb(0x80, 0x40, 0xff)
+        } else {
+            egui::Color32::from_rgb(0x40, 0x70, 0xff)
+        };
+    }
     match step {
-        Step::Input | Step::Render => egui::Color32::from_rgb(0x40, 0x70, 0xff),
+        Step::Input => egui::Color32::from_rgb(0x40, 0x70, 0xff),
+        Step::Render => unreachable!("géré par le early return ci-dessus"),
         Step::Digits => egui::Color32::from_rgb(0xb0, 0x60, 0x00),
         Step::WordSeg => egui::Color32::from_rgb(0x00, 0x90, 0x90),
         Step::Model => egui::Color32::from_rgb(0xb0, 0x00, 0xb0),
@@ -228,12 +291,20 @@ struct WorkflowViewer<'a> {
     state: &'a mut PipelineState,
     /// Backend actif, affiché dans le titre du nœud « Modèle ».
     model_label: &'a str,
+    /// Backend de reconnaissance actif : le nœud de prétraitement affiche
+    /// « Features [1,T,8] » (online rten) ou « Rendu image » (CRNN), et les
+    /// étapes hors pile sont grisées.
+    backend: BackendKind,
+    /// Le classifieur de chiffres est-il dans la pile (HybridRecognizer) ?
+    digits_in_pile: bool,
 }
 
 impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
     fn title(&mut self, node: &NodeData) -> String {
         if node.step == Step::Model {
             model_node_title(self.model_label)
+        } else if node.step == Step::Render {
+            preproc_title(self.backend == BackendKind::Online).to_string()
         } else {
             node.step.label().to_string()
         }
@@ -264,7 +335,7 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
     ) -> impl SnarlPin + 'static {
         let step = snarl[pin.id.node].step;
         ui.label(egui::RichText::new(step.input_desc()).small().monospace());
-        PinInfo::circle().with_fill(pin_color(step))
+        PinInfo::circle().with_fill(pin_color(step, self.backend == BackendKind::Online))
     }
 
     fn show_output(
@@ -274,8 +345,14 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
         snarl: &mut Snarl<NodeData>,
     ) -> impl SnarlPin + 'static {
         let step = snarl[pin.id.node].step;
-        ui.label(egui::RichText::new(step.output_desc()).small().monospace());
-        PinInfo::circle().with_fill(pin_color(step))
+        let online = self.backend == BackendKind::Online;
+        let desc = if step == Step::Render {
+            preproc_out_desc(online)
+        } else {
+            step.output_desc()
+        };
+        ui.label(egui::RichText::new(desc).small().monospace());
+        PinInfo::circle().with_fill(pin_color(step, online))
     }
 
     fn has_body(&mut self, _node: &NodeData) -> bool {
@@ -293,12 +370,19 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
         let step = snarl[node].step;
         let info = snarl[node].info.clone();
         let enabled = self.state.is_enabled(step);
-        let color = if enabled {
-            egui::Color32::GRAY
-        } else {
+        let inactive = step_inactive_for_backend(step, self.backend, self.digits_in_pile);
+        let color = if inactive || !enabled {
             egui::Color32::DARK_RED
+        } else {
+            egui::Color32::GRAY
         };
-        let text = if info.is_empty() { "…" } else { info.as_str() };
+        let text = if inactive {
+            "hors pile pour ce backend"
+        } else if info.is_empty() {
+            "…"
+        } else {
+            info.as_str()
+        };
         ui.label(egui::RichText::new(text).small().monospace().color(color));
     }
 
@@ -312,6 +396,7 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
     ) {
         let step = snarl[node].step;
         let toggleable = step.toggleable() && (step != Step::WordSeg || self.state.has_word_seg);
+        let inactive = step_inactive_for_backend(step, self.backend, self.digits_in_pile);
         ui.horizontal(|ui| {
             if toggleable {
                 let mut on = self.state.is_enabled(step);
@@ -321,13 +406,16 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
             }
             // egui-snarl : quand show_header est implémenté, c'est lui qui rend
             // le header (title() n'est plus affiché) → le nœud « Modèle » y
-            // montre le backend actif (choix du menu des modèles).
+            // montre le backend actif, et le nœud de prétraitement « Features
+            // [1,T,8] » (online) ou « Rendu image » (CRNN).
             let mut t = if step == Step::Model {
                 egui::RichText::new(model_node_title(self.model_label)).strong()
+            } else if step == Step::Render {
+                egui::RichText::new(preproc_title(self.backend == BackendKind::Online)).strong()
             } else {
                 egui::RichText::new(step.label()).strong()
             };
-            if toggleable && !self.state.is_enabled(step) {
+            if inactive || (toggleable && !self.state.is_enabled(step)) {
                 t = t.color(egui::Color32::DARK_RED);
             }
             ui.label(t);
@@ -386,6 +474,7 @@ impl InkApp {
             Some(rx),
         );
         app.online_model = online_model;
+        app.backend = app.compute_backend();
         // Label initial du backend sur le nœud « Modèle » du graphe workflow.
         app.pipeline.set_model_label(app.current_model_label());
         // --record-input : enregistre chaque frame dans un fichier JSONL.
@@ -436,6 +525,7 @@ impl InkApp {
             model_index,
             model_desc,
             online_model: None,
+            backend: BackendKind::Image,
             model_loading: false,
             model_rx: None,
             cfg,
@@ -614,6 +704,25 @@ impl InkApp {
         }
     }
 
+    /// Backend de reconnaissance actif, déduit de la source du menu et du
+    /// modèle online chargé (voir `BackendKind` pour la correspondance avec
+    /// les phases réelles du graphe).
+    fn compute_backend(&self) -> BackendKind {
+        if matches!(self.model_sources[self.model_index], ModelSource::Digits) {
+            BackendKind::Digits
+        } else if self.online_model.is_some() {
+            BackendKind::Online
+        } else {
+            BackendKind::Image
+        }
+    }
+
+    /// Le classifieur de chiffres isolés est-il dans la pile active
+    /// (HybridRecognizer, « +chiffres LR » dans la description) ?
+    fn digits_in_pile(&self) -> bool {
+        self.model_desc.contains("chiffres LR")
+    }
+
     /// Bascule sur le modèle reçu de l'arrière-plan et re-reconnaît ce qui
     /// est à l'écran avec le nouveau modèle.
     fn apply_loaded_model(&mut self, rec: Box<dyn Recognizer>, desc: String, online: Option<String>) {
@@ -623,6 +732,7 @@ impl InkApp {
         self.recognizer = rec;
         self.model_desc = desc;
         self.online_model = online;
+        self.backend = self.compute_backend();
         // Le nouveau reconnaisseur récupère l'état courant du pipeline
         // (étapes activables/désactivables du graphe workflow).
         self.apply_pipeline_options();
@@ -965,7 +1075,10 @@ impl InkApp {
             .map(|ci| format!("{}×{}", ci.width(), ci.height()));
         let feats_t = self.debug_feats.as_ref().map(|f| f.len() / ink::FEATURE_F);
         let eff = self.pipeline.state.effective_decode_options(&self.decode_opts);
-        let model_in = if self.online_model.is_some() {
+        let online = self.backend == BackendKind::Online;
+        // Le prétraitement réel dépend du backend : features [1,T,8] pour le
+        // modèle online rten (pas de rendu image), image H×W pour le CRNN.
+        let preproc_out = if online {
             match feats_t {
                 Some(t) => format!("features [1,{t},8]"),
                 None => "features [1,T,8]".to_string(),
@@ -973,6 +1086,7 @@ impl InkApp {
         } else {
             img.clone().unwrap_or_else(|| "—".to_string())
         };
+        let model_in = preproc_out.clone();
         let model_label = self
             .online_model
             .clone()
@@ -991,14 +1105,21 @@ impl InkApp {
         let en_digits = self.pipeline.state.is_enabled(Step::Digits);
         let en_wordseg = self.pipeline.state.is_enabled(Step::WordSeg);
         let threshold = self.cfg.digits_threshold;
+        let digits_in_pile = self.digits_in_pile();
         for node in self.pipeline.snarl.nodes_mut() {
+            // Hors pile pour ce backend (ex. rendu image/CRNN/CTC quand le
+            // backend est « chiffres isolés ») : la trace le dit explicitement.
+            if step_inactive_for_backend(node.step, self.backend, digits_in_pile) {
+                node.info = "hors pile pour ce backend".to_string();
+                continue;
+            }
             node.info = match node.step {
                 Step::Input => format!("{n_strokes} strokes"),
                 Step::Digits => format!(
-                    "seuil {threshold:.2} — {}",
+                    "image 28×28 → LR · seuil {threshold:.2} — {}",
                     if en_digits { "actif" } else { "désactivé" }
                 ),
-                Step::Render => img.clone().unwrap_or_else(|| "—".to_string()),
+                Step::Render => preproc_out.clone(),
                 Step::WordSeg => {
                     if en_wordseg {
                         "actif".to_string()
@@ -1137,6 +1258,8 @@ impl InkApp {
                     });
                     ui.separator();
                     let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
+                    let backend = self.backend;
+                    let digits_in_pile = self.digits_in_pile();
                     let PipelineUi {
                         state,
                         snarl,
@@ -1148,6 +1271,8 @@ impl InkApp {
                         &mut WorkflowViewer {
                             state,
                             model_label: &model_label,
+                            backend,
+                            digits_in_pile,
                         },
                         ui,
                     );
@@ -2481,6 +2606,70 @@ mod tests {
         app.model_loading = true;
         app.pipeline.set_model_label(app.current_model_label());
         assert_eq!(app.pipeline.model_label, "chargement…");
+    }
+
+    #[test]
+    fn pretraitement_et_phases_refletent_le_backend() {
+        // Online rten : on travaille sur les trajectoires, pas sur une image.
+        assert_eq!(preproc_title(true), "Features [1,T,8]");
+        assert_eq!(preproc_out_desc(true), "features [1,T,8]");
+        // CRNN image : rendu image.
+        assert_eq!(preproc_title(false), "Rendu image");
+        assert_eq!(preproc_out_desc(false), "image H×W");
+        // Backend « chiffres isolés » : les phases image/CRNN/CTC sont hors pile.
+        assert!(step_inactive_for_backend(Step::Render, BackendKind::Digits, true));
+        assert!(step_inactive_for_backend(Step::Model, BackendKind::Digits, true));
+        assert!(step_inactive_for_backend(Step::BeamCtc, BackendKind::Digits, true));
+        assert!(!step_inactive_for_backend(Step::Digits, BackendKind::Digits, true));
+        // Backend online/image : la branche chiffres n'existe que si le LR
+        // est dans la pile (HybridRecognizer).
+        assert!(!step_inactive_for_backend(Step::Model, BackendKind::Online, true));
+        assert!(step_inactive_for_backend(Step::Digits, BackendKind::Online, false));
+        assert!(!step_inactive_for_backend(Step::Digits, BackendKind::Online, true));
+    }
+
+    #[test]
+    fn graphe_grise_les_phases_hors_pile_selon_le_backend() {
+        let mut app = app_test();
+        // Backend « chiffres isolés » (dernière entrée du menu).
+        let idx = app
+            .model_sources
+            .iter()
+            .position(|s| matches!(s, ModelSource::Digits))
+            .unwrap();
+        app.model_index = idx;
+        app.apply_loaded_model(
+            Box::new(MockRecognizer),
+            "chiffres isolés 0-9 · LR softmax MNIST (embarqué)".to_string(),
+            None,
+        );
+        assert_eq!(app.backend, BackendKind::Digits);
+        let infos: Vec<(Step, String)> = app
+            .pipeline
+            .snarl
+            .nodes()
+            .map(|n| (n.step, n.info.clone()))
+            .collect();
+        let model_info = &infos.iter().find(|(s, _)| *s == Step::Model).unwrap().1;
+        assert!(model_info.contains("hors pile"), "info={model_info}");
+        // Backend online : prétraitement = features, nœud Modèle actif.
+        app.model_index = 0; // « online rten » (première entrée du menu)
+        app.apply_loaded_model(
+            Box::new(MockRecognizer),
+            "mock · +chiffres LR-MNIST seuil 0.85".to_string(),
+            Some("model.onnx (embarqué)".to_string()),
+        );
+        assert_eq!(app.backend, BackendKind::Online);
+        let infos: Vec<(Step, String)> = app
+            .pipeline
+            .snarl
+            .nodes()
+            .map(|n| (n.step, n.info.clone()))
+            .collect();
+        let render = &infos.iter().find(|(s, _)| *s == Step::Render).unwrap().1;
+        assert!(render.contains("features"), "render={render}");
+        let model_info = &infos.iter().find(|(s, _)| *s == Step::Model).unwrap().1;
+        assert!(!model_info.contains("hors pile"), "info={model_info}");
     }
 
     #[test]

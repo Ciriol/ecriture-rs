@@ -25,6 +25,22 @@ impl Norm {
             Norm::NegOneOne => v * 2.0 - 1.0,
         }
     }
+
+    /// Nom lisible pour la trace du prétraitement (mode debug).
+    pub fn name(self) -> &'static str {
+        match self {
+            Norm::ZeroOne => "0..1 (p/255)",
+            Norm::NegOneOne => "-1..1 (p/127.5 - 1)",
+        }
+    }
+
+    /// Plage de sortie de la normalisation.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Norm::ZeroOne => (0.0, 1.0),
+            Norm::NegOneOne => (-1.0, 1.0),
+        }
+    }
 }
 
 /// `Send` : l'UI charge un autre modèle dans un thread d'arrière-plan et
@@ -57,6 +73,15 @@ pub trait Recognizer: Send {
     /// `[(greedy, 0.0)]` en mode glouton) — pour la comparaison greedy/beam de
     /// l'inspecteur de logits. `None` par défaut.
     fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        None
+    }
+
+    /// Trace des **sous-étapes** du prétraitement image (rendu brut → resize →
+    /// normalisation, avec miniatures + histogrammes) à la dernière
+    /// reconnaissance — pour l'inspecteur du pin « Rendu image » du graphe
+    /// workflow (mode debug, `pintrace::RenderTrace`). `None` par défaut
+    /// (modèles online : pas d'image, voir `last_input_features`).
+    fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
         None
     }
 
@@ -358,6 +383,22 @@ pub enum Backend {
     Pylaia(crate::pylaia::PylaiaCrnn),
 }
 
+/// Description textuelle de l'étape de rendu des strokes (pour la trace du
+/// prétraitement en mode debug) : bbox, échelle, épaisseur du trait, image.
+fn render_detail(strokes: &[crate::ink::Stroke], height: u32) -> String {
+    let p = crate::ink::render_params(strokes, height);
+    format!(
+        "bbox {:.0}×{:.0} px · échelle ×{:.3} (ligne à 75 % de H={}) · trait {:.1} px (H/10) · lissage fenêtre 5 · image {}×{}",
+        p.bbox.2 - p.bbox.0,
+        p.bbox.3 - p.bbox.1,
+        p.scale,
+        height,
+        p.thickness,
+        p.width,
+        p.height
+    )
+}
+
 /// Reconnaissance via un CRNN chargé depuis un checkpoint torch.
 /// Entrée : image grayscale prétraitée selon le backend. Sortie : logits [1, T, C].
 pub struct CrnnRecognizer {
@@ -379,6 +420,15 @@ pub struct CrnnRecognizer {
     /// Dernier N-best décodé (avant rescoring lexique ; `[(greedy, 0.0)]` en
     /// mode glouton) — comparaison greedy/beam de l'inspecteur.
     last_nbest: Vec<(String, f64)>,
+    /// Image rendue brute (avant resize vers `input_h`) à la dernière
+    /// reconnaissance — 1re sous-étape de la trace de prétraitement.
+    last_raw: Option<GrayImage>,
+    /// Détail de l'étape de rendu (bbox, échelle, trait) posé par
+    /// `recognize_strokes` via `ink::render_params`.
+    last_render_detail: String,
+    /// Trace des sous-étapes du prétraitement (rendu → resize → normalisation)
+    /// — inspecteur du pin « Rendu image » (`pintrace::RenderTrace`).
+    last_trace: Option<crate::pintrace::RenderTrace>,
 }
 
 impl CrnnRecognizer {
@@ -440,6 +490,9 @@ impl CrnnRecognizer {
             last_t: 0,
             last_c: 0,
             last_nbest: Vec::new(),
+            last_raw: None,
+            last_render_detail: String::new(),
+            last_trace: None,
         })
     }
 
@@ -483,6 +536,9 @@ impl CrnnRecognizer {
             last_t: 0,
             last_c: 0,
             last_nbest: Vec::new(),
+            last_raw: None,
+            last_render_detail: String::new(),
+            last_trace: None,
         })
     }
 
@@ -514,6 +570,9 @@ impl CrnnRecognizer {
             last_t: 0,
             last_c: 0,
             last_nbest: Vec::new(),
+            last_raw: None,
+            last_render_detail: String::new(),
+            last_trace: None,
         })
     }
 
@@ -560,6 +619,38 @@ impl CrnnRecognizer {
         }
     }
 
+    /// Mémorise la trace du prétraitement (sous-étapes rendu → resize →
+    /// normalisation, avec miniatures + histogrammes) pour l'inspecteur du
+    /// pin « Rendu image » du graphe workflow (mode debug,
+    /// `pintrace::RenderTrace`).
+    fn record_preproc(
+        &mut self,
+        raw: &GrayImage,
+        resized: &GrayImage,
+        resize_desc: String,
+        norm_desc: String,
+        data: &[f32],
+    ) {
+        use crate::pintrace::{RenderStep, RenderTrace};
+        self.last_raw = Some(raw.clone());
+        let (lo, hi, moy) = crate::pintrace::f32_stats(data);
+        self.last_trace = Some(RenderTrace {
+            steps: vec![
+                RenderStep::new(
+                    "rendu strokes → image brute",
+                    self.last_render_detail.clone(),
+                    self.last_raw.clone(),
+                ),
+                RenderStep::new("resize → entrée modèle", resize_desc, Some(resized.clone())),
+                RenderStep::new(
+                    "normalisation",
+                    format!("{norm_desc} · tenseur: min {lo:.3} · max {hi:.3} · moy {moy:.3}"),
+                    None,
+                ),
+            ],
+        });
+    }
+
     /// Prétraitement + inférence sur une image : logits aplatis [T*C] + (T, C).
     /// Mémorise les logits (`last_logits`) pour l'inspecteur de heatmap (debug).
     fn forward_image(&mut self, img: &GrayImage) -> Result<(Vec<f32>, usize, usize)> {
@@ -603,6 +694,19 @@ impl CrnnRecognizer {
                     data[i] = self.norm.apply(p.0[0] as f32 / 255.0);
                 }
                 self.last_input = Some(resized.clone());
+                self.record_preproc(
+                    img,
+                    &resized,
+                    format!(
+                        "Triangle (bilinéaire) · {}×{} → {}×{} (ratio conservé, PIL BILINEAR)",
+                        img.width(),
+                        img.height(),
+                        self.input_h,
+                        w
+                    ),
+                    format!("{} · plage {:?}", self.norm.name(), self.norm.range()),
+                    &data,
+                );
                 Tensor::from_vec(
                     data,
                     (1, 1, self.input_h as usize, w as usize),
@@ -630,6 +734,19 @@ impl CrnnRecognizer {
                     }
                 }
                 self.last_input = Some(resized.clone());
+                self.record_preproc(
+                    img,
+                    &resized,
+                    format!(
+                        "Triangle (bilinéaire) · {}×{} → {}×{} (taille FIXE, 3 canaux gris répliqué)",
+                        img.width(),
+                        img.height(),
+                        h,
+                        w
+                    ),
+                    format!("(p/255 - mean)/std · mean {mean:?} · std {std:?}"),
+                    &data,
+                );
                 Tensor::from_vec(data, (1, 3, h as usize, w as usize), &self.device)
                     .context("construction du tenseur d'entrée")
             }
@@ -649,6 +766,19 @@ impl CrnnRecognizer {
                     data[i] = (255 - p.0[0]) as f32 / 255.0;
                 }
                 self.last_input = Some(resized.clone());
+                self.record_preproc(
+                    img,
+                    &resized,
+                    format!(
+                        "Lanczos3 · {}×{} → {}×{} (ratio conservé)",
+                        img.width(),
+                        img.height(),
+                        self.input_h,
+                        w
+                    ),
+                    "inversion (255 - p)/255 · plage (0.0, 1.0) · fond 0, encre 1".to_string(),
+                    &data,
+                );
                 Tensor::from_vec(
                     data,
                     (1, 1, self.input_h as usize, w as usize),
@@ -670,20 +800,28 @@ impl Recognizer for CrnnRecognizer {
         // Rendu à 2x la hauteur d'entrée : le resize bilinéaire final dans
         // image_to_tensor fait alors un vrai anti-aliasing (comme une image
         // scannée), au lieu d'un double rééchantillonnage dur 64 -> 32.
-        let img = crate::ink::render_to_image(strokes, self.input_h * 2);
+        let h = self.input_h * 2;
+        self.last_render_detail = render_detail(strokes, h);
+        let img = crate::ink::render_to_image(strokes, h);
         self.recognize(&img)
     }
 
     fn recognize_strokes_nbest(&mut self, strokes: &[crate::ink::Stroke]) -> Result<Vec<(String, f64)>> {
         // Même rendu que `recognize_strokes`, mais on récupère le N-best brut
         // (avant rescoring lexique) pour la fusion tardive.
-        let img = crate::ink::render_to_image(strokes, self.input_h * 2);
+        let h = self.input_h * 2;
+        self.last_render_detail = render_detail(strokes, h);
+        let img = crate::ink::render_to_image(strokes, h);
         let (flat, t, c) = self.forward_image(&img)?;
         Ok(self.decode_nbest(&flat, t, c))
     }
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.last_input.as_ref()
+    }
+
+    fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
+        self.last_trace.as_ref()
     }
 
     fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
@@ -849,12 +987,20 @@ impl Recognizer for HybridRecognizer {
         self.inner.last_input_image()
     }
 
+    fn last_input_features(&self) -> Option<&[f32]> {
+        self.inner.last_input_features()
+    }
+
     fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
         self.inner.last_logits()
     }
 
     fn last_nbest(&self) -> Option<&[(String, f64)]> {
         self.inner.last_nbest()
+    }
+
+    fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
+        self.inner.last_render_trace()
     }
 
     fn set_decode_options(&mut self, opts: &DecodeOptions) {
@@ -1348,5 +1494,80 @@ mod tests {
             g.save("/tmp/model_input.png").unwrap();
             eprintln!("input modèle {}x{} -> /tmp/model_input.png", g.width(), g.height());
         }
+    }
+
+    /// Test réel (à lancer explicitement) : la trace du prétraitement
+    /// (`last_render_trace`) est remplie après `recognize_strokes` sur le vrai
+    /// CRNN — 3 sous-étapes (rendu brut, resize, normalisation) avec
+    /// miniatures et histogrammes cohérents.
+    /// `cargo test --release -- --ignored --nocapture render_trace_crnn`
+    #[test]
+    #[ignore]
+    fn render_trace_crnn_apres_reconnaissance() {
+        let device = Device::Cpu;
+        let (pth, vocab, config_json) =
+            crate::model::download_model_files("Sachin-0001/crnn-iam-handwriting").unwrap();
+        let mconfig: crate::model::ModelConfig =
+            serde_json::from_str(&std::fs::read_to_string(config_json).unwrap()).unwrap();
+        let input_h = mconfig.image_height.unwrap_or(32);
+        let mut rec = CrnnRecognizer::with_options(
+            &pth,
+            &vocab,
+            mconfig.num_classes.unwrap_or(80),
+            mconfig.hidden_size.unwrap_or(256),
+            input_h,
+            Norm::NegOneOne,
+            DecodeOptions::default(),
+            &device,
+        )
+        .unwrap();
+        // Un « I » vertical synthétique.
+        let mut s = crate::ink::Stroke::new();
+        for i in 0..40 {
+            s.push(crate::ink::Point {
+                x: 100.0,
+                y: 50.0 + i as f32 * 4.0,
+                t: i as f64 * 0.016,
+                pressure: 1.0,
+            });
+        }
+        let txt = rec.recognize_strokes(&[s]).unwrap();
+        println!("reconnu: {txt:?}");
+        let tr = rec
+            .last_render_trace()
+            .expect("trace remplie après recognize_strokes");
+        assert_eq!(tr.steps.len(), 3, "rendu brut + resize + normalisation");
+        assert!(tr.steps[0].image.is_some(), "rendu brut avec miniature");
+        assert!(tr.steps[1].image.is_some(), "resize avec miniature");
+        assert!(tr.steps[2].image.is_none(), "normalisation sans image");
+        assert!(
+            tr.steps[0].detail.contains("bbox"),
+            "détail du rendu: {}",
+            tr.steps[0].detail
+        );
+        assert!(
+            tr.steps[1].detail.contains("Triangle"),
+            "détail du resize: {}",
+            tr.steps[1].detail
+        );
+        assert!(
+            tr.steps[2].detail.contains("-1..1"),
+            "détail de la normalisation: {}",
+            tr.steps[2].detail
+        );
+        // Histogrammes cohérents avec les images (autant de bins que de pixels).
+        for st in &tr.steps {
+            if let Some(img) = &st.image {
+                assert_eq!(
+                    st.hist.iter().sum::<u32>(),
+                    img.width() * img.height(),
+                    "histogramme de l'étape {}",
+                    st.name
+                );
+            }
+        }
+        // Le rendu brut fait 2x la hauteur d'entrée, le resize retombe à input_h.
+        assert_eq!(tr.steps[0].image.as_ref().unwrap().height(), input_h * 2);
+        assert_eq!(tr.steps[1].image.as_ref().unwrap().height(), input_h);
     }
 }

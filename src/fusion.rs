@@ -225,6 +225,10 @@ impl Recognizer for FusionRecognizer {
         self.online.last_input_features()
     }
 
+    fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
+        self.image.last_render_trace()
+    }
+
     fn set_decode_options(&mut self, opts: &DecodeOptions) {
         self.opts = opts.clone();
         self.image.set_decode_options(opts);

@@ -157,6 +157,7 @@ fn niri_msg(args: &[&str]) -> String {
 fn find_app_window() -> Option<u64> {
     let out = niri_msg(&["windows"]);
     let mut id = None;
+    let mut fallback = None;
     for line in out.lines() {
         if let Some(rest) = line.trim().strip_prefix("Window ID ") {
             id = rest
@@ -165,11 +166,20 @@ fn find_app_window() -> Option<u64> {
                 .collect::<String>()
                 .parse::<u64>()
                 .ok();
-        } else if line.contains("Title:") && line.to_lowercase().contains("ecriture") {
-            return id;
+        } else if line.contains("Title:") {
+            let title = line.split("Title:").nth(1).unwrap_or("").trim().to_lowercase();
+            // Titre exact de l'app egui : prioritaire (les terminaux ouverts
+            // dans ~/Projets/ecriture-rs ont un titre de chemin contenant
+            // aussi « ecriture » → les exclure du fallback via « / »).
+            if title == "ecriture-rs" {
+                return id;
+            }
+            if title.contains("ecriture") && !title.contains('/') && fallback.is_none() {
+                fallback = id;
+            }
         }
     }
-    None
+    fallback
 }
 
 /// Capture via wayland-mcp ; renvoie (shot_id, image RGB, w, h) et sauve le PNG.
@@ -512,7 +522,54 @@ fn main() {
         mcp.call("wait", json!({"ms": 700}));
         let (shot_c, img_c, _, _) = screenshot(&mut mcp, &artifacts, "shot3-debug.png");
 
-        // 7b) Backend actif reflété dans le graphe workflow (la fenêtre est
+        // 7a) Re-reconnaissance en mode debug (clic « Reconnaître ») : les
+        //      inspecteurs de pins se remplissent (logits du modèle actif,
+        //      trace du prétraitement, N-best — voir `draw_pin_inspector`).
+        //      ATTENTION : une fois « debug » coché, la case « workflow »
+        //      apparaît dans la barre haute et décale les boutons → on
+        //      recalcule les widgets sur la capture courante.
+        let buttons_c: Vec<_> = top_bar_widgets(&img_c, strip, 55)
+            .into_iter()
+            .filter(|r| r.3 - r.2 >= strip / 2 && r.1 - r.0 >= 30)
+            .collect();
+        let btn_reco_c = buttons_c.first().copied().unwrap_or(btn_reconnaitre);
+        let (rbx, rby) = center(btn_reco_c);
+        let _ = click_px(&mut mcp, &shot_c, rbx, rby);
+        mcp.call("wait", json!({"ms": 1800}));
+        let (shot_c2, img_c2, _, _) = screenshot(&mut mcp, &artifacts, "shot3b-debug-reco.png");
+
+        // 7b) Inspecteur de pins : la case « logits » de la barre du panneau
+        //      workflow (premier petit carré de la bande y=strip..strip+40)
+        //      ouvre l'inspecteur sous le graphe → diff significatif.
+        let band = image::imageops::crop_imm(&img_c2, 0, strip, w, 40).to_image();
+        // Case « logits » : petit bloc carré (~20 px) après les deux boutons
+        // « Annuler » / « Tout réactiver » (x > 240 en 1920x1080) — ne pas
+        // confondre avec les bords arrondis des boutons (texte pleine hauteur).
+        let cbs: Vec<_> = top_bar_widgets(&band, 40, 25)
+            .into_iter()
+            .filter(|r| {
+                let (ww, hh) = (r.1 - r.0, r.3 - r.2);
+                (12..=44).contains(&ww) && (10..=24).contains(&hh) && r.0 > 240
+            })
+            .collect();
+        let cb_logits = cbs
+            .first()
+            .map(|r| (r.0, r.1, r.2 + strip, r.3 + strip))
+            .unwrap_or((272, 308, strip + 8, strip + 28));
+        {
+            let (lx, ly) = center(cb_logits);
+            let _ = click_px(&mut mcp, &shot_c2, lx, ly);
+            mcp.call("wait", json!({"ms": 900}));
+            let (shot_i, img_i, _, _) = screenshot(&mut mcp, &artifacts, "shot7-inspecteur-pins.png");
+            let changed_insp = diff_count(&img_c2, &img_i, 0, strip + 40, w, 400);
+            check!(
+                "workflow.inspecteur-pins",
+                changed_insp > 400,
+                format!("case « logits » {cb_logits:?} → {changed_insp} px changés dans le panneau workflow (y {}..{})", strip + 40, strip + 440)
+            );
+        }
+
+        // 7c) Backend actif reflété dans le graphe workflow (la fenêtre est
         //     ouverte depuis le coche « debug ») : on change de modèle dans le
         //     menu déroulant (bas à gauche, combo « online rten + image · … »)
         //     vers la dernière entrée (« chiffres isolés 0-9 »), et le nœud

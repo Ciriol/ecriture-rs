@@ -342,6 +342,14 @@ impl Recognizer for WordSegRecognizer {
         self.inner.last_nbest()
     }
 
+    fn last_input_features(&self) -> Option<&[f32]> {
+        self.inner.last_input_features()
+    }
+
+    fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
+        self.inner.last_render_trace()
+    }
+
     fn set_decode_options(&mut self, opts: &crate::recognizer::DecodeOptions) {
         self.inner.set_decode_options(opts);
     }

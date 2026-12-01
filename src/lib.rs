@@ -15,6 +15,7 @@ pub mod logview;
 pub mod model;
 pub mod online;
 pub mod pipeline;
+pub mod pintrace;
 pub mod pylaia;
 pub mod recognizer;
 pub mod tablet;

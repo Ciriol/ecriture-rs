@@ -137,7 +137,52 @@ pub fn bounding_box(strokes: &[Stroke]) -> Option<(f32, f32, f32, f32)> {
 /// L'épaisseur du trait est proportionnelle à la hauteur (~height/10), proche
 /// de l'encre IAM à 32 px (~3 px une fois redimensionnée).
 pub fn render_to_image(strokes: &[Stroke], height: u32) -> GrayImage {
-    let (min_x, min_y, max_x, max_y) = bounding_box(strokes).unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let p = render_params(strokes, height);
+    let (min_x, min_y, _, _) = p.bbox;
+    let mut img = GrayImage::from_pixel(p.width, p.height, Luma([255]));
+
+    for stroke in strokes {
+        // Lissage (moyenne glissante) du chemin rééchantillonné : réduit le
+        // bruit du capteur (micro-zigzags) qui tache le rendu final.
+        let pts = smooth_path(&stroke.resample(p.thickness / 2.0), 5);
+        for w in pts.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            draw_line(
+                &mut img,
+                p.off_x + (x0 - min_x) * p.scale,
+                p.off_y + (y0 - min_y) * p.scale,
+                p.off_x + (x1 - min_x) * p.scale,
+                p.off_y + (y1 - min_y) * p.scale,
+                p.thickness,
+            );
+        }
+    }
+    img
+}
+
+/// Paramètres du rendu d'une image de ligne (contrat AGENTS.md), calculés à
+/// part de `render_to_image` pour pouvoir les **tracer** (mode debug :
+/// sous-étapes du bloc « Rendu image », `pintrace::RenderTrace`).
+pub struct RenderParams {
+    pub width: u32,
+    pub height: u32,
+    /// Bounding box des strokes (min_x, min_y, max_x, max_y).
+    pub bbox: (f32, f32, f32, f32),
+    /// Échelle appliquée aux strokes (la ligne occupe 75 % de la hauteur).
+    pub scale: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+    /// Épaisseur du trait (~height/10).
+    pub thickness: f32,
+}
+
+/// Calcule les paramètres de rendu qu'utiliserait `render_to_image(strokes,
+/// height)` : centrage de la bbox à 75 % de la hauteur, padding horizontal
+/// ≥ height/2 de chaque côté, largeur min 2×height, trait ~height/10.
+pub fn render_params(strokes: &[Stroke], height: u32) -> RenderParams {
+    let bbox = bounding_box(strokes).unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let (min_x, min_y, max_x, max_y) = bbox;
     let w = (max_x - min_x).max(1.0);
     let h = (max_y - min_y).max(1.0);
     // La ligne de texte occupe 75 % de la hauteur, centrée verticalement.
@@ -148,28 +193,16 @@ pub fn render_to_image(strokes: &[Stroke], height: u32) -> GrayImage {
     // Centrage horizontal de la bounding box dans l'image.
     let off_x = (width as f32 - text_w) / 2.0;
     let off_y = (height as f32 - h * scale) / 2.0;
-
-    let mut img = GrayImage::from_pixel(width, height, Luma([255]));
     let thickness = (height as f32 / 10.0).max(2.0);
-
-    for stroke in strokes {
-        // Lissage (moyenne glissante) du chemin rééchantillonné : réduit le
-        // bruit du capteur (micro-zigzags) qui tache le rendu final.
-        let pts = smooth_path(&stroke.resample(thickness / 2.0), 5);
-        for w in pts.windows(2) {
-            let (x0, y0) = w[0];
-            let (x1, y1) = w[1];
-            draw_line(
-                &mut img,
-                off_x + (x0 - min_x) * scale,
-                off_y + (y0 - min_y) * scale,
-                off_x + (x1 - min_x) * scale,
-                off_y + (y1 - min_y) * scale,
-                thickness,
-            );
-        }
+    RenderParams {
+        width,
+        height,
+        bbox,
+        scale,
+        off_x,
+        off_y,
+        thickness,
     }
-    img
 }
 
 /// Lissage d'un chemin (x, y) par moyenne glissante de `w` points.
@@ -402,6 +435,34 @@ mod tests {
         let img = render_to_image(&[s], 32);
         assert_eq!(img.height(), 32);
         assert!(img.width() >= 64);
+    }
+
+    #[test]
+    fn render_params_coherent_avec_render_to_image() {
+        // render_params décrit exactement ce que rend render_to_image
+        // (utilisé pour tracer les sous-étapes en mode debug).
+        let mut s = Stroke::new();
+        for i in 0..100 {
+            let x = i as f32 * 2.0;
+            let y = 30.0 + (i as f32 / 10.0).sin() * 30.0;
+            s.push(Point { x, y, t: i as f64 * 0.016, pressure: 1.0 });
+        }
+        let p = render_params(&[s.clone()], 64);
+        let img = render_to_image(&[s], 64);
+        assert_eq!((p.width, p.height), (img.width(), img.height()));
+        // bbox ~198×~60 (sinusoïde discrète), échelle = 75 % de 64 / hauteur bbox
+        assert!((p.bbox.2 - p.bbox.0 - 198.0).abs() < 1.0);
+        let h = p.bbox.3 - p.bbox.1;
+        assert!(h > 59.0 && h <= 60.0, "h={h}");
+        assert!((p.scale - 64.0 * 0.75 / h).abs() < 1e-4);
+        // trait ~ height/10
+        assert!((p.thickness - 6.4).abs() < 1e-4);
+        // centrage vertical : off_y = (64 - 60*scale)/2 > 0 (marge haute)
+        assert!(p.off_y > 0.0);
+        // cas vide : bbox par défaut 1x1, largeur min 2*height
+        let p0 = render_params(&[], 32);
+        assert_eq!(p0.bbox, (0.0, 0.0, 1.0, 1.0));
+        assert!(p0.width >= 64);
     }
 
     /// Demo visuelle (à lancer explicitement) : écrit "IN" en bâtons,

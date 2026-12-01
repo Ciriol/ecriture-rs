@@ -8,6 +8,7 @@ use eframe::egui;
 use ecriture_rs::digits::DigitClassifier;
 use ecriture_rs::ink::{self, Point, Stroke};
 use ecriture_rs::logview::{self, LogitsView};
+use ecriture_rs::pintrace::{self, FeatsView, RenderTrace};
 use ecriture_rs::pipeline::{PipelineState, Step};
 use ecriture_rs::recognizer::{
     CrnnRecognizer, DecodeOptions, DigitRecognizer, HybridRecognizer, MockRecognizer, Norm,
@@ -66,8 +67,14 @@ struct InkApp {
     /// dernière reconnaissance (mode debug) depuis `Recognizer::last_logits`
     /// + `last_nbest` (voir `logview::LogitsView`, note vault 10.2).
     logits_view: Option<LogitsView>,
-    /// Le panneau de l'inspecteur de logits est-il ouvert (panneau workflow) ?
-    logits_open: bool,
+    /// Trace des sous-étapes du prétraitement image (rendu brut → resize →
+    /// normalisation, miniatures + histogrammes), remplie à la dernière
+    /// reconnaissance depuis `Recognizer::last_render_trace` (mode debug,
+    /// `pintrace::RenderTrace`) — inspecteur du pin « Rendu image ».
+    render_trace: Option<RenderTrace>,
+    /// Inspecteur de pin ouvert dans le panneau workflow (clic sur un pin du
+    /// graphe, case « logits », ou menu du nœud) : `None` = fermé.
+    inspector: Option<PinFlow>,
     /// Réception des événements du stylet lus via evdev.
     tablet_rx: Option<Receiver<TabletEvent>>,
     /// Compteur d'événements tablette reçus (pour le mode debug).
@@ -269,6 +276,50 @@ fn step_inactive_for_backend(s: Step, backend: BackendKind, digits_in_pile: bool
     }
 }
 
+/// Flux de données qu'on peut inspecter en cliquant sur un pin du graphe
+/// workflow (mode debug) : chaque pin ouvre un panneau dédié sous le graphe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PinFlow {
+    /// Pin du nœud de prétraitement (« Rendu image » / « Features [T,8] ») :
+    /// sous-étapes du rendu (miniatures + histogrammes) ou courbes des
+    /// features de trajectoire.
+    Preproc,
+    /// Pin « logits [T, C] » (sortie Modèle / entrée Beam CTC) : heatmap +
+    /// diagnostic CTC (inspecteur de logits, note vault 10.2).
+    Logits,
+    /// Pin « N-best » (sortie Beam CTC / Lexique → Sortie) : comparatif
+    /// glouton / beam / final (après lexique) avec diff.
+    Nbest,
+    /// Pin de la branche chiffres LR : miniature 28×28 + seuil.
+    Digits,
+}
+
+impl PinFlow {
+    fn label(self) -> &'static str {
+        match self {
+            PinFlow::Preproc => "Prétraitement (rendu / features)",
+            PinFlow::Logits => "Logits [T, C] (heatmap)",
+            PinFlow::Nbest => "N-best : glouton / beam / final",
+            PinFlow::Digits => "Chiffre isolé (LR 28×28)",
+        }
+    }
+}
+
+/// Flux inspectable porté par un pin du graphe : `is_output` distingue la
+/// sortie de l'entrée d'un nœud, `idx` est l'index du pin.
+fn pin_flow(step: Step, is_output: bool, idx: usize) -> Option<PinFlow> {
+    match (step, is_output, idx) {
+        (Step::Input, true, 0) | (Step::Render, _, _) => Some(PinFlow::Preproc),
+        (Step::Input, true, 1) => Some(PinFlow::Digits),
+        (Step::Model, true, _) | (Step::BeamCtc, false, 0) => Some(PinFlow::Logits),
+        (Step::BeamCtc, true, _) | (Step::Lexicon, _, _) | (Step::Output, false, 0) => {
+            Some(PinFlow::Nbest)
+        }
+        (Step::Digits, _, _) | (Step::Output, false, 1) => Some(PinFlow::Digits),
+        _ => None,
+    }
+}
+
 /// Couleur de pin selon le type de donnée qui transite. Le nœud de
 /// prétraitement change de couleur selon le backend : bleu = image, violet =
 /// features de trajectoires (online rten).
@@ -304,9 +355,15 @@ struct WorkflowViewer<'a> {
     backend: BackendKind,
     /// Le classifieur de chiffres est-il dans la pile (HybridRecognizer) ?
     digits_in_pile: bool,
-    /// Ouvrir l'inspecteur de logits (heatmap T×C) — set par le menu du nœud
-    /// « Beam CTC ».
-    logits_open: &'a mut bool,
+    /// Inspecteur de pin à ouvrir (set au clic sur un pin ou via le menu d'un
+    /// nœud) — rendu sous le graphe par `InkApp::ui_inner`.
+    inspector: &'a mut Option<PinFlow>,
+    /// Image envoyée au modèle (backend image) : aperçu inline dans le body
+    /// du nœud « Rendu image » (miniature + mini-histogramme).
+    img: Option<&'a egui::ColorImage>,
+    /// Features [T, 8] envoyées au modèle online : mini-courbes dans le body
+    /// du nœud de prétraitement (backend online).
+    feats: Option<&'a [f32]>,
 }
 
 impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
@@ -345,6 +402,24 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
     ) -> impl SnarlPin + 'static {
         let step = snarl[pin.id.node].step;
         ui.label(egui::RichText::new(step.input_desc()).small().monospace());
+        // Pin cliquable : ouvre l'inspecteur du flux qui entre ici.
+        if let Some(flow) = pin_flow(step, false, pin.id.input) {
+            let r = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new("inspecter")
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(0x40, 0x70, 0xff)),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("ouvrir l'inspecteur de ce flux sous le graphe");
+            if r.clicked() {
+                *self.inspector = Some(flow);
+            }
+        }
         PinInfo::circle().with_fill(pin_color(step, self.backend == BackendKind::Online))
     }
 
@@ -362,6 +437,24 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
             step.output_desc()
         };
         ui.label(egui::RichText::new(desc).small().monospace());
+        // Pin cliquable : ouvre l'inspecteur du flux qui sort ici.
+        if let Some(flow) = pin_flow(step, true, pin.id.output) {
+            let r = ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new("inspecter")
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(0x40, 0x70, 0xff)),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("ouvrir l'inspecteur de ce flux sous le graphe");
+            if r.clicked() {
+                *self.inspector = Some(flow);
+            }
+        }
         PinInfo::circle().with_fill(pin_color(step, online))
     }
 
@@ -386,6 +479,23 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
         } else {
             egui::Color32::GRAY
         };
+        // Aperçu inline du flux de prétraitement dans le nœud « Rendu image »
+        // / « Features [T,8] » : miniature + mini-histogramme (backend image)
+        // ou mini-courbes des 8 features (backend online). Le détail complet
+        // (sous-étapes) s'ouvre en cliquant sur le pin « inspecter ».
+        if step == Step::Render && !inactive {
+            if self.backend == BackendKind::Online {
+                if let Some(f) = self.feats {
+                    draw_feats_plot(ui, f, ink::FEATURE_F, 150.0, 40.0, false);
+                }
+            } else if let Some(ci) = self.img {
+                let tex = ui
+                    .ctx()
+                    .load_texture("wf_render_thumb", ci.clone(), egui::TextureOptions::NEAREST);
+                ui.add(egui::Image::new(&tex).max_size(egui::vec2(150.0, 44.0)));
+                draw_histogram(ui, &pintrace::histogram(ci.as_raw()), 150.0, 14.0);
+            }
+        }
         let text = if inactive {
             "hors pile pour ce backend"
         } else if info.is_empty() {
@@ -458,8 +568,20 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
         // Le nœud « Beam CTC » ouvre l'inspecteur de logits (heatmap T×C,
         // diagnostic CTC — note vault 10.2).
         if step == Step::BeamCtc && ui.button("Inspecter les logits (heatmap)").clicked() {
-            *self.logits_open = true;
+            *self.inspector = Some(PinFlow::Logits);
             ui.close();
+        }
+        // Les autres nœuds ouvrent l'inspecteur de leur flux de sortie.
+        if step != Step::BeamCtc {
+            if let Some(flow) = pin_flow(step, true, 0) {
+                if ui
+                    .button(format!("Inspecter : {}", flow.label()))
+                    .clicked()
+                {
+                    *self.inspector = Some(flow);
+                    ui.close();
+                }
+            }
         }
     }
 }
@@ -536,7 +658,8 @@ impl InkApp {
             debug_img: None,
             debug_feats: None,
             logits_view: None,
-            logits_open: false,
+            render_trace: None,
+            inspector: None,
             tablet_rx,
             tablet_count: 0,
             model_sources,
@@ -1047,6 +1170,9 @@ impl InkApp {
                 .map(|f| f.to_vec());
             // Inspecteur de logits : derniers logits [T, C] + N-best du modèle.
             self.logits_view = LogitsView::from_recognizer(self.recognizer.as_ref());
+            // Trace des sous-étapes du prétraitement image (inspecteur du pin
+            // « Rendu image » ; None pour le modèle online, géré par les features).
+            self.render_trace = self.recognizer.last_render_trace().cloned();
             self.update_pipeline_trace();
         }
     }
@@ -1276,10 +1402,26 @@ impl InkApp {
                                 }
                             }
                         }
-                        ui.checkbox(&mut self.logits_open, "logits");
+                        // Case « logits » = raccourci vers l'inspecteur de logits
+                        // (les autres inspecteurs de pins s'ouvrent en cliquant
+                        // sur un pin « inspecter » du graphe).
+                        let mut on = self.inspector == Some(PinFlow::Logits);
+                        if ui.checkbox(&mut on, "logits").changed() {
+                            self.inspector = if on { Some(PinFlow::Logits) } else { None };
+                        }
+                        if let Some(flow) = self.inspector {
+                            ui.label(
+                                egui::RichText::new(format!("inspecteur : {}", flow.label()))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(0x40, 0x70, 0xff)),
+                            );
+                            if ui.button("fermer").clicked() {
+                                self.inspector = None;
+                            }
+                        }
                         ui.label(
                             egui::RichText::new(
-                                "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver",
+                                "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver · pin « inspecter » = inspecteur de flux",
                             )
                             .small()
                             .color(egui::Color32::GRAY),
@@ -1289,7 +1431,9 @@ impl InkApp {
                     let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
                     let backend = self.backend;
                     let digits_in_pile = self.digits_in_pile();
-                    let logits_open = &mut self.logits_open;
+                    let inspector = &mut self.inspector;
+                    let img = self.debug_img.as_ref();
+                    let feats = self.debug_feats.as_deref();
                     let PipelineUi {
                         state,
                         snarl,
@@ -1303,19 +1447,42 @@ impl InkApp {
                             model_label: &model_label,
                             backend,
                             digits_in_pile,
-                            logits_open,
+                            inspector,
+                            img,
+                            feats,
                         },
                         ui,
                     );
                     if ctrl_z {
                         state.undo();
                     }
-                    // Inspecteur de logits (heatmap T×C + diagnostic CTC), sous le
-                    // graphe : ouvert via la case « logits » ou le menu du nœud
-                    // « Beam CTC » (note vault 10.2).
-                    if *logits_open {
+                    // Inspecteur de pin actif, sous le graphe : ouvert en cliquant
+                    // sur un pin « inspecter », via la case « logits » ou le menu
+                    // d'un nœud (heatmap logits, sous-étapes du rendu, courbes de
+                    // features, comparatif N-best glouton/beam/final — notes vault
+                    // 10.2 et 12).
+                    if let Some(flow) = *inspector {
                         ui.separator();
-                        draw_logits_inspector(ui, self.logits_view.as_ref());
+                        let mut final_text = self.result.clone();
+                        if !self.pending_text.is_empty() {
+                            if !final_text.is_empty() {
+                                final_text.push(' ');
+                            }
+                            final_text.push_str(&self.pending_text);
+                        }
+                        draw_pin_inspector(
+                            ui,
+                            flow,
+                            self.render_trace.as_ref(),
+                            self.debug_img.as_ref(),
+                            self.debug_feats.as_deref(),
+                            self.logits_view.as_ref(),
+                            &final_text,
+                            &self.strokes,
+                            backend,
+                            self.cfg.digits_threshold,
+                            self.pipeline.state.is_enabled(Step::Digits),
+                        );
                     }
                 });
         }
@@ -1542,30 +1709,7 @@ fn draw_debug_view(ui: &mut egui::Ui, feats: Option<&[f32]>, img: Option<&egui::
         );
         let avail = ui.available_size();
         let side = avail.x.min(avail.y).max(40.0);
-        let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_stroke(
-            rect,
-            0.0,
-            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            egui::StrokeKind::Inside,
-        );
-        // px, py ∈ [-1, 1] -> coordonnées du plot (y vers le haut)
-        let pts: Vec<egui::Pos2> = feats
-            .chunks_exact(f)
-            .map(|c| {
-                egui::pos2(
-                    rect.left() + (c[0] + 1.0) / 2.0 * rect.width(),
-                    rect.bottom() - (c[1] + 1.0) / 2.0 * rect.height(),
-                )
-            })
-            .collect();
-        if pts.len() >= 2 {
-            painter.add(egui::Shape::line(
-                pts,
-                egui::Stroke::new(1.5, ui.visuals().strong_text_color()),
-            ));
-        }
+        draw_traj_scatter(ui, feats, f, side);
         ui.label(
             egui::RichText::new(format!("{t} pas × {f} features (px,py,dx,dy,dt,p,cos,sin)"))
                 .small(),
@@ -1591,8 +1735,9 @@ fn draw_debug_view(ui: &mut egui::Ui, feats: Option<&[f32]>, img: Option<&egui::
 }
 
 /// Panneau de l'inspecteur de logits (note vault 10.2) : heatmap T×C + chemin
-/// argmax, flags diagnostiques CTC, comparatif glouton vs N-best du beam.
-fn draw_logits_inspector(ui: &mut egui::Ui, view: Option<&LogitsView>) {
+/// argmax, flags diagnostiques CTC, comparatif glouton vs N-best du beam vs
+/// texte final (après rescoring lexique).
+fn draw_logits_inspector(ui: &mut egui::Ui, view: Option<&LogitsView>, final_text: &str) {
     match view {
         None => {
             ui.label(
@@ -1612,7 +1757,7 @@ fn draw_logits_inspector(ui: &mut egui::Ui, view: Option<&LogitsView>) {
                     ui.separator();
                     draw_logit_flags(ui, v);
                     ui.separator();
-                    draw_nbest_compare(ui, v);
+                    draw_nbest_compare(ui, v, final_text);
                 });
         }
     }
@@ -1750,10 +1895,42 @@ fn draw_logit_flags(ui: &mut egui::Ui, v: &LogitsView) {
     }
 }
 
-/// Comparatif glouton vs N-best du beam : pour chaque hypothèse, diff
-/// préfixe/suffixe avec le glouton (rouge = présent dans le glouton mais pas
-/// dans l'hypothèse, vert = ajouté par l'hypothèse).
-fn draw_nbest_compare(ui: &mut egui::Ui, v: &LogitsView) {
+/// Deux lignes de diff préfixe/suffixe entre `a` (label_a) et `b` (label_b) :
+/// préfixe/suffixe communs en couleur de texte, partie propre à `a` en rouge,
+/// partie propre à `b` en vert.
+fn draw_diff_pair(ui: &mut egui::Ui, label_a: &str, a: &str, label_b: &str, b: &str) {
+    let text_col = ui.visuals().text_color();
+    let mono = |color: egui::Color32| egui::TextFormat {
+        font_id: egui::FontId::monospace(11.0),
+        color,
+        ..Default::default()
+    };
+    let (pre, ga, gb, suf) = logview::char_diff(a, b);
+    let mut job_a = egui::text::LayoutJob::default();
+    job_a.append(&format!("{label_a} \""), 0.0, mono(text_col));
+    job_a.append(&pre, 0.0, mono(text_col));
+    if !ga.is_empty() {
+        job_a.append(&ga, 0.0, mono(egui::Color32::RED));
+    }
+    job_a.append(&suf, 0.0, mono(text_col));
+    job_a.append("\"", 0.0, mono(text_col));
+    ui.label(job_a);
+    let mut job_b = egui::text::LayoutJob::default();
+    job_b.append(&format!("{label_b} \""), 0.0, mono(text_col));
+    job_b.append(&pre, 0.0, mono(text_col));
+    if !gb.is_empty() {
+        job_b.append(&gb, 0.0, mono(egui::Color32::GREEN));
+    }
+    job_b.append(&suf, 0.0, mono(text_col));
+    job_b.append("\"", 0.0, mono(text_col));
+    ui.label(job_b);
+}
+
+/// Comparatif **glouton vs N-best du beam vs final** : pour chaque hypothèse,
+/// diff préfixe/suffixe avec le glouton (rouge = présent dans le glouton mais
+/// pas dans l'hypothèse, vert = ajouté par l'hypothèse), puis le texte final
+/// (après rescoring lexique) diffé contre le top-1 du beam.
+fn draw_nbest_compare(ui: &mut egui::Ui, v: &LogitsView, final_text: &str) {
     ui.label(
         egui::RichText::new(format!(
             "glouton ({} car.) : \"{}\"",
@@ -1763,50 +1940,409 @@ fn draw_nbest_compare(ui: &mut egui::Ui, v: &LogitsView) {
         .small()
         .monospace(),
     );
-    if v.nbest.is_empty() {
+    if !v.nbest.is_empty() {
+        for (i, (txt, score)) in v.nbest.iter().take(8).enumerate() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "#{} · score CTC {:+.2} · {} car.",
+                    i + 1,
+                    score,
+                    txt.chars().count()
+                ))
+                .small()
+                .monospace(),
+            );
+            draw_diff_pair(ui, "glouton", &v.greedy_text, "hyp.  ", txt);
+        }
+    } else {
         ui.label(
             egui::RichText::new("pas de N-best (beam = 1 ?)")
                 .small()
                 .color(egui::Color32::GRAY),
         );
-        return;
     }
-    let text_col = ui.visuals().text_color();
-    let mono = |color: egui::Color32| egui::TextFormat {
-        font_id: egui::FontId::monospace(11.0),
-        color,
-        ..Default::default()
-    };
-    for (i, (txt, score)) in v.nbest.iter().take(8).enumerate() {
+    // Texte final (après rescoring lexique) vs top-1 du beam (ou glouton).
+    if !final_text.is_empty() {
+        ui.separator();
+        let base = v
+            .nbest
+            .first()
+            .map(|(s, _)| s.as_str())
+            .unwrap_or(&v.greedy_text);
         ui.label(
             egui::RichText::new(format!(
-                "#{} · score CTC {:+.2} · {} car.",
-                i + 1,
-                score,
-                txt.chars().count()
+                "final après lexique ({} car.) : \"{final_text}\"",
+                final_text.chars().count()
             ))
             .small()
-            .monospace(),
+            .strong(),
         );
-        let (pre, gmid, bmid, suf) = logview::char_diff(&v.greedy_text, txt);
-        let mut job_g = egui::text::LayoutJob::default();
-        job_g.append("glouton \"", 0.0, mono(text_col));
-        job_g.append(&pre, 0.0, mono(text_col));
-        if !gmid.is_empty() {
-            job_g.append(&gmid, 0.0, mono(egui::Color32::RED));
+        draw_diff_pair(ui, "beam top-1", base, "final    ", final_text);
+    }
+}
+
+/// Panneau de l'**inspecteur de pin** actif (clic sur un pin « inspecter » du
+/// graphe workflow, case « logits » ou menu d'un nœud) : sous-étapes du
+/// prétraitement (image : miniatures + histogrammes ; online : courbes des
+/// features [T,8]), heatmap des logits, comparatif N-best glouton/beam/final,
+/// branche chiffres LR 28×28. Notes vault 10.2 et 12.
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_inspector(
+    ui: &mut egui::Ui,
+    flow: PinFlow,
+    trace: Option<&RenderTrace>,
+    img: Option<&egui::ColorImage>,
+    feats: Option<&[f32]>,
+    logits: Option<&LogitsView>,
+    final_text: &str,
+    strokes: &[Stroke],
+    backend: BackendKind,
+    digits_threshold: f32,
+    digits_on: bool,
+) {
+    ui.label(egui::RichText::new(flow.label()).strong().size(14.0));
+    match flow {
+        PinFlow::Preproc if backend == BackendKind::Online => draw_feats_inspector(ui, feats),
+        PinFlow::Preproc => draw_render_trace_inspector(ui, trace, img),
+        PinFlow::Logits => draw_logits_inspector(ui, logits, final_text),
+        PinFlow::Nbest => draw_nbest_full(ui, logits, final_text),
+        PinFlow::Digits => draw_digits_inspector(ui, strokes, digits_threshold, digits_on),
+    }
+}
+
+/// Inspecteur du pin de prétraitement, backend **image** : les sous-étapes du
+/// bloc « Rendu image » (rendu brut → resize → normalisation), chacune avec sa
+/// miniature et son histogramme de niveaux de gris. Si le reconnaisseur
+/// n'expose pas de trace (reconnaissance directe sur image), repli sur
+/// l'image envoyée au modèle.
+fn draw_render_trace_inspector(
+    ui: &mut egui::Ui,
+    trace: Option<&RenderTrace>,
+    img: Option<&egui::ColorImage>,
+) {
+    let Some(tr) = trace else {
+        // Repli : miniature + histogramme de l'image envoyée au modèle.
+        match img {
+            Some(ci) => {
+                ui.label(
+                    egui::RichText::new("image envoyée au modèle (pas de trace détaillée)")
+                        .small()
+                        .monospace(),
+                );
+                let tex = ui
+                    .ctx()
+                    .load_texture("wf_preproc_fallback", ci.clone(), egui::TextureOptions::NEAREST);
+                ui.add(egui::Image::new(&tex).max_size(egui::vec2(240.0, 72.0)));
+                draw_histogram(ui, &pintrace::histogram(ci.as_raw()), ui.available_width(), 48.0);
+            }
+            None => {
+                ui.label(
+                    egui::RichText::new(
+                        "pas encore d'image — tracez puis reconnaissez (backend image)",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            }
         }
-        job_g.append(&suf, 0.0, mono(text_col));
-        job_g.append("\"", 0.0, mono(text_col));
-        ui.label(job_g);
-        let mut job_b = egui::text::LayoutJob::default();
-        job_b.append("hyp.  \"", 0.0, mono(text_col));
-        job_b.append(&pre, 0.0, mono(text_col));
-        if !bmid.is_empty() {
-            job_b.append(&bmid, 0.0, mono(egui::Color32::GREEN));
+        return;
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "sous-étapes du rendu image : {} étape(s)",
+            tr.steps.len()
+        ))
+        .small()
+        .strong(),
+    );
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(430.0)
+        .show(ui, |ui| {
+            for (i, s) in tr.steps.iter().enumerate() {
+                ui.label(
+                    egui::RichText::new(format!("{}. {}", i + 1, s.name))
+                        .small()
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(&s.detail)
+                        .small()
+                        .monospace()
+                        .color(egui::Color32::GRAY),
+                );
+                if let Some(g) = &s.image {
+                    let ci = egui::ColorImage::from_gray(
+                        [g.width() as usize, g.height() as usize],
+                        g.as_raw(),
+                    );
+                    let tex = ui.ctx().load_texture(
+                        format!("wf_step_{i}"),
+                        ci,
+                        egui::TextureOptions::NEAREST,
+                    );
+                    ui.add(egui::Image::new(&tex).max_size(egui::vec2(240.0, 72.0)));
+                    draw_histogram(ui, &s.hist, ui.available_width().max(120.0), 48.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}×{} px · encre (gris < 128) : {:.1} %",
+                            g.width(),
+                            g.height(),
+                            s.ink_ratio() * 100.0
+                        ))
+                        .small()
+                        .monospace()
+                        .color(egui::Color32::GRAY),
+                    );
+                }
+                ui.separator();
+            }
+        });
+}
+
+/// Histogramme 256 niveaux de gris (barres bleues sur fond sombre), alloué
+/// dans un rectangle de `w`×`h`.
+fn draw_histogram(ui: &mut egui::Ui, hist: &[u32; 256], w: f32, h: f32) {
+    let (rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(w.max(40.0), h.max(10.0)),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    let max = *hist.iter().max().unwrap_or(&1) as f32;
+    let bw = rect.width() / 256.0;
+    let bar = egui::Color32::from_rgb(90, 140, 255);
+    for (i, &n) in hist.iter().enumerate() {
+        if n == 0 {
+            continue;
         }
-        job_b.append(&suf, 0.0, mono(text_col));
-        job_b.append("\"", 0.0, mono(text_col));
-        ui.label(job_b);
+        let bh = (n as f32 / max) * rect.height();
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                rect.min + egui::vec2(i as f32 * bw, rect.bottom() - bh),
+                egui::vec2(bw + 0.5, bh),
+            ),
+            0.0,
+            bar,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Inspecteur du pin de prétraitement, backend **online** : courbes des 8
+/// features de trajectoire `[T, 8]` en fonction du pas de temps, stats
+/// min/max par feature, et nuage de la trajectoire (px, py).
+fn draw_feats_inspector(ui: &mut egui::Ui, feats: Option<&[f32]>) {
+    let Some(f) = feats else {
+        ui.label(
+            egui::RichText::new(
+                "pas encore de features — tracez puis reconnaissez (backend online rten)",
+            )
+            .small()
+            .color(egui::Color32::GRAY),
+        );
+        return;
+    };
+    let v = FeatsView::new(f, ink::FEATURE_F);
+    ui.label(
+        egui::RichText::new(format!(
+            "features [1, {}, {}] · {} pas de temps · {} strokes",
+            v.t,
+            v.f,
+            v.t,
+            v.t / 32.max(1) // approximation : t_per_stroke = 32 (voir online.rs)
+        ))
+        .small()
+        .monospace(),
+    );
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(430.0)
+        .show(ui, |ui| {
+            draw_feats_plot(ui, f, ink::FEATURE_F, ui.available_width().max(200.0), 180.0, true);
+            ui.separator();
+            ui.horizontal(|ui| {
+                for fi in 0..v.f {
+                    let (lo, hi) = v.minmax(fi);
+                    let name = pintrace::FEATURE_NAMES.get(fi).copied().unwrap_or("?");
+                    ui.label(
+                        egui::RichText::new(format!("{name} [{lo:.2}, {hi:.2}]"))
+                            .small()
+                            .monospace(),
+                    );
+                }
+            });
+            ui.separator();
+            ui.label(egui::RichText::new("trajectoire (px, py) :").small().strong());
+            draw_traj_scatter(ui, f, ink::FEATURE_F, 140.0);
+        });
+}
+
+/// Courbes des `f` features de trajectoire en fonction du pas de temps `t`
+/// (une polyligne par feature, couleurs fixes), avec légende si `legend`.
+/// Au survol : valeurs des features au pas de temps pointé.
+fn draw_feats_plot(ui: &mut egui::Ui, feats: &[f32], f: usize, w: f32, h: f32, legend: bool) {
+    const COLORS: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(255, 90, 90),   // px
+        egui::Color32::from_rgb(255, 170, 60),  // py
+        egui::Color32::from_rgb(230, 230, 90),  // dx
+        egui::Color32::from_rgb(90, 220, 90),   // dy
+        egui::Color32::from_rgb(90, 220, 220),  // dt
+        egui::Color32::from_rgb(90, 130, 255),  // p
+        egui::Color32::from_rgb(190, 110, 255), // cos
+        egui::Color32::from_rgb(255, 120, 200), // sin
+    ];
+    let v = FeatsView::new(feats, f);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(w.max(60.0), h.max(24.0)),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    if v.t >= 2 {
+        for fi in 0..v.f.min(8) {
+            let (lo, hi) = v.minmax(fi);
+            let span = (hi - lo).max(1e-6);
+            let pts: Vec<egui::Pos2> = v
+                .series(fi)
+                .iter()
+                .enumerate()
+                .map(|(t, &val)| {
+                    egui::pos2(
+                        rect.left() + (t as f32 / (v.t - 1) as f32) * rect.width(),
+                        rect.bottom() - ((val - lo) / span) * rect.height(),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.2, COLORS[fi])));
+        }
+        // Au survol : pas de temps + valeurs des features.
+        if let Some(pos) = resp.hover_pos() {
+            let t = (((pos.x - rect.left()) / rect.width() * (v.t - 1) as f32).round() as i32)
+                .clamp(0, v.t as i32 - 1) as usize;
+            resp.on_hover_ui_at_pointer(|ui| {
+                ui.label(format!("t={t}"));
+                for fi in 0..v.f.min(8) {
+                    let val = feats[t * v.f + fi];
+                    let name = pintrace::FEATURE_NAMES.get(fi).copied().unwrap_or("?");
+                    ui.label(
+                        egui::RichText::new(format!("  {name} = {val:.3}"))
+                            .small()
+                            .monospace()
+                            .color(COLORS[fi.min(7)]),
+                    );
+                }
+            });
+        }
+    }
+    if legend {
+        ui.horizontal(|ui| {
+            for fi in 0..v.f.min(8) {
+                let name = pintrace::FEATURE_NAMES.get(fi).copied().unwrap_or("?");
+                ui.label(egui::RichText::new(name).small().monospace().color(COLORS[fi]));
+            }
+        });
+    }
+}
+
+/// Nuage de la trajectoire (features px, py ∈ [-1, 1]) dans un carré de
+/// `side` px (y vers le haut).
+fn draw_traj_scatter(ui: &mut egui::Ui, feats: &[f32], f: usize, side: f32) {
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    let pts: Vec<egui::Pos2> = feats
+        .chunks_exact(f.max(1))
+        .map(|c| {
+            egui::pos2(
+                rect.left() + (c[0] + 1.0) / 2.0 * rect.width(),
+                rect.bottom() - (c[1] + 1.0) / 2.0 * rect.height(),
+            )
+        })
+        .collect();
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(1.5, ui.visuals().strong_text_color()),
+        ));
+    }
+}
+
+/// Inspecteur de la branche chiffres LR : miniature du rendu 28×28 envoyé au
+/// classifieur (calculé ici depuis les strokes courants), seuil et état.
+fn draw_digits_inspector(ui: &mut egui::Ui, strokes: &[Stroke], threshold: f32, digits_on: bool) {
+    ui.label(
+        egui::RichText::new(format!(
+            "classifieur LR softmax MNIST (embarqué) · seuil {threshold:.2} · {}",
+            if digits_on { "actif" } else { "désactivé" }
+        ))
+        .small()
+        .monospace(),
+    );
+    if strokes.is_empty() {
+        ui.label(
+            egui::RichText::new("tracez un glyphe isolé pour voir le rendu 28×28")
+                .small()
+                .color(egui::Color32::GRAY),
+        );
+        return;
+    }
+    let img28 = ecriture_rs::digits::render_strokes_28(strokes);
+    let ci = egui::ColorImage::from_gray([28, 28], img28.as_raw());
+    let tex = ui
+        .ctx()
+        .load_texture("wf_digits28", ci, egui::TextureOptions::NEAREST);
+    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(112.0, 112.0)));
+    ui.label(
+        egui::RichText::new("rendu 28×28 envoyé au LR (affiché ×4, pixels nets)")
+            .small()
+            .color(egui::Color32::GRAY),
+    );
+}
+
+/// Inspecteur du pin « N-best » : comparatif glouton / beam / final avec diff
+/// (réutilise l'inspecteur de logits quand il y a des logits).
+fn draw_nbest_full(ui: &mut egui::Ui, logits: Option<&LogitsView>, final_text: &str) {
+    match logits {
+        None => {
+            ui.label(
+                egui::RichText::new(
+                    "pas encore de N-best — tracez puis reconnaissez (backend ligne)",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
+            if !final_text.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("texte final : \"{final_text}\""))
+                        .small()
+                        .monospace(),
+                );
+            }
+        }
+        Some(v) => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(430.0)
+                .show(ui, |ui| {
+                    draw_nbest_compare(ui, v, final_text);
+                });
+        }
     }
 }
 
@@ -2934,7 +3470,7 @@ mod tests {
         );
         app.debug = true;
         app.wf_open = true;
-        app.logits_open = true;
+        app.inspector = Some(PinFlow::Logits);
         // Trace un stroke à la souris puis reconnaît : l'inspecteur se remplit.
         run_frame(
             &mut app,
@@ -2969,6 +3505,171 @@ mod tests {
             .snarl
             .nodes()
             .any(|n| n.step == Step::BeamCtc && n.info.contains("logits 4×4")));
+    }
+
+    #[test]
+    fn pin_flow_couvre_les_pins_des_flux() {
+        assert_eq!(pin_flow(Step::Input, true, 0), Some(PinFlow::Preproc));
+        assert_eq!(pin_flow(Step::Input, true, 1), Some(PinFlow::Digits));
+        assert_eq!(pin_flow(Step::Render, true, 0), Some(PinFlow::Preproc));
+        assert_eq!(pin_flow(Step::Render, false, 0), Some(PinFlow::Preproc));
+        assert_eq!(pin_flow(Step::Model, true, 0), Some(PinFlow::Logits));
+        assert_eq!(pin_flow(Step::BeamCtc, false, 0), Some(PinFlow::Logits));
+        assert_eq!(pin_flow(Step::BeamCtc, true, 0), Some(PinFlow::Nbest));
+        assert_eq!(pin_flow(Step::Lexicon, true, 0), Some(PinFlow::Nbest));
+        assert_eq!(pin_flow(Step::Lexicon, false, 0), Some(PinFlow::Nbest));
+        assert_eq!(pin_flow(Step::Output, false, 0), Some(PinFlow::Nbest));
+        assert_eq!(pin_flow(Step::Digits, true, 0), Some(PinFlow::Digits));
+        assert_eq!(pin_flow(Step::Output, false, 1), Some(PinFlow::Digits));
+        // pas de flux inspectable sur l'entrée du nœud d'entrée / sortie de sortie
+        assert_eq!(pin_flow(Step::Input, false, 0), None);
+        assert_eq!(pin_flow(Step::Output, true, 0), None);
+    }
+
+    /// Stub qui expose tous les flux debug : image d'entrée + trace du
+    /// prétraitement (sous-étapes), features [T,8], logits + N-best.
+    struct StubPinTrace {
+        img: image::GrayImage,
+        trace: RenderTrace,
+        feats: Vec<f32>,
+        logits: Vec<f32>,
+        charset: Vec<char>,
+        nbest: Vec<(String, f64)>,
+    }
+
+    impl StubPinTrace {
+        fn new() -> Self {
+            let mut raw = image::GrayImage::from_raw(8, 4, vec![255u8; 32]).unwrap();
+            raw.put_pixel(2, 1, image::Luma([0]));
+            raw.put_pixel(3, 1, image::Luma([0]));
+            raw.put_pixel(5, 2, image::Luma([80]));
+            let resized = image::GrayImage::from_raw(16, 8, vec![200u8; 128]).unwrap();
+            let trace = RenderTrace {
+                steps: vec![
+                    pintrace::RenderStep::new(
+                        "rendu strokes → image brute",
+                        "bbox 10×5 px · échelle ×0.8".into(),
+                        Some(raw),
+                    ),
+                    pintrace::RenderStep::new(
+                        "resize → entrée modèle",
+                        "Triangle · 8×4 → 8×16".into(),
+                        Some(resized),
+                    ),
+                    pintrace::RenderStep::new("normalisation", "-1..1 (p/127.5 - 1)".into(), None),
+                ],
+            };
+            let mut feats = vec![0.0f32; 16 * 8];
+            for t in 0..16 {
+                feats[t * 8] = (t as f32 / 15.0) * 2.0 - 1.0; // px croît
+                feats[t * 8 + 1] = ((t as f32) / 5.0).sin(); // py sinusoïde
+            }
+            let mut logits = vec![-5.0f32; 16];
+            logits[0 * 4 + 1] = 5.0;
+            logits[1 * 4 + 1] = 5.0;
+            logits[2 * 4 + 0] = 5.0;
+            logits[3 * 4 + 2] = 5.0;
+            Self {
+                img: image::GrayImage::from_raw(8, 4, vec![255u8; 32]).unwrap(),
+                trace,
+                feats,
+                logits,
+                charset: vec!['\u{0}', 'a', 'b', 'c'],
+                nbest: vec![("ab".to_string(), -1.0), ("ac".to_string(), -2.0)],
+            }
+        }
+    }
+
+    impl Recognizer for StubPinTrace {
+        fn recognize(&mut self, _img: &image::GrayImage) -> anyhow::Result<String> {
+            Ok("ab".to_string())
+        }
+        fn recognize_strokes(&mut self, _strokes: &[Stroke]) -> anyhow::Result<String> {
+            Ok("ab".to_string())
+        }
+        fn last_input_image(&self) -> Option<&image::GrayImage> {
+            Some(&self.img)
+        }
+        fn last_input_features(&self) -> Option<&[f32]> {
+            Some(&self.feats)
+        }
+        fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+            Some((&self.logits, 4, 4, &self.charset, 0))
+        }
+        fn last_nbest(&self) -> Option<&[(String, f64)]> {
+            Some(&self.nbest)
+        }
+        fn last_render_trace(&self) -> Option<&RenderTrace> {
+            Some(&self.trace)
+        }
+    }
+
+    /// Les inspecteurs de pins (prétraitement image/online, logits, N-best,
+    /// chiffres) se remplissent à la reconnaissance et rendent sans panique
+    /// dans le panneau workflow, y compris l'aperçu inline du nœud « Rendu ».
+    #[test]
+    fn inspecteurs_pins_rendent_sans_panique() {
+        let ctx = egui::Context::default();
+        let src = ModelSource::Repo("Sachin-0001/crnn-iam-handwriting".into());
+        let mut app = InkApp::with_tablet_rx(
+            Box::new(StubPinTrace::new()),
+            "stub pins".to_string(),
+            model_choices(&src),
+            0,
+            Config::default(),
+            DecodeOptions::default(),
+            None,
+        );
+        app.debug = true;
+        app.wf_open = true;
+        // Trace un stroke à la souris puis reconnaît : les inspecteurs se remplissent.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(300.0, 300.0)),
+                ptr_button(egui::pos2(300.0, 300.0), true),
+            ],
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(360.0, 330.0)),
+                ptr_button(egui::pos2(360.0, 330.0), false),
+            ],
+        );
+        app.recognize_all();
+        // La trace du prétraitement est bien récupérée du reconnaisseur.
+        let tr = app.render_trace.as_ref().expect("render_trace remplie");
+        assert_eq!(tr.steps.len(), 3);
+        assert!(tr.steps[0].image.is_some());
+        assert!(tr.steps[0].hist.iter().sum::<u32>() > 0);
+        assert!(tr.steps[2].image.is_none());
+        // Backend image : les 4 inspecteurs de pins rendent sans panique.
+        assert_eq!(app.backend, BackendKind::Image);
+        for flow in [
+            PinFlow::Preproc,
+            PinFlow::Logits,
+            PinFlow::Nbest,
+            PinFlow::Digits,
+        ] {
+            app.inspector = Some(flow);
+            run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(500.0, 200.0))]);
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        // Backend online : l'inspecteur de prétraitement montre les courbes [T,8].
+        app.backend = BackendKind::Online;
+        app.update_pipeline_trace();
+        app.inspector = Some(PinFlow::Preproc);
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(500.0, 260.0))]);
+        run_frame(&mut app, &ctx, vec![]);
+        // Le nœud « Rendu » affiche la trace (features [1,16,8] en backend online).
+        assert!(app
+            .pipeline
+            .snarl
+            .nodes()
+            .any(|n| n.step == Step::Render && n.info.contains("features")));
     }
 
     #[test]

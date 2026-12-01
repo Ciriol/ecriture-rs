@@ -11,6 +11,7 @@ pub mod fusion;
 pub mod ink;
 pub mod inkml;
 pub mod lexicon;
+pub mod logview;
 pub mod model;
 pub mod online;
 pub mod pipeline;

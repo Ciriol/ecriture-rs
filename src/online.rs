@@ -67,6 +67,13 @@ pub struct OnlineRecognizer {
     opts: DecodeOptions,
     /// Dernières features envoyées au modèle (`[T, FEATURE_F]`), pour le debug.
     last_feats: Vec<f32>,
+    /// Derniers logits `[T, C]` produits par le modèle (inspecteur de logits
+    /// en mode debug, `logview::LogitsView`) + largeur T.
+    last_logits: Vec<f32>,
+    last_width: usize,
+    /// Dernier N-best décodé (avant rescoring lexique ; `[(greedy, 0.0)]` en
+    /// mode glouton) — comparaison greedy/beam de l'inspecteur.
+    last_nbest: Vec<(String, f64)>,
 }
 
 /// Partie « modèle » d'un `OnlineRecognizer`, chargeable indépendamment du
@@ -109,6 +116,9 @@ impl OnlineRecognizer {
             inner,
             opts: parts.opts,
             last_feats: Vec::new(),
+            last_logits: Vec::new(),
+            last_width: 0,
+            last_nbest: Vec::new(),
         }
     }
 
@@ -152,7 +162,7 @@ impl OnlineRecognizer {
 
 impl OnlineRecognizer {
     /// Features + logits du modèle de trajectoires pour des strokes
-    /// (`None` si aucun point). Pose `last_feats` pour le debug UI.
+    /// (`None` si aucun point). Pose `last_feats` et `last_logits` (debug UI).
     fn strokes_logits(&mut self, strokes: &[ink::Stroke]) -> Result<Option<(Vec<f32>, usize)>> {
         let feats = ink::strokes_to_features(strokes, T_PER_STROKE);
         let t = feats.len() / ink::FEATURE_F;
@@ -161,6 +171,8 @@ impl OnlineRecognizer {
         }
         self.last_feats = feats.clone();
         let (logits, width) = self.logits(&feats, t)?;
+        self.last_logits = logits.clone();
+        self.last_width = width;
         Ok(Some((logits, width)))
     }
 
@@ -198,15 +210,12 @@ impl Recognizer for OnlineRecognizer {
         // beam CTC N-best avec shallow fusion du LM de caractères, puis
         // rescoring des N-best par le lexique de langue (ex. lexique-fr embarqué).
         if self.opts.beam_size <= 1 {
-            Ok(ctc_greedy_decode(
-                &logits,
-                width,
-                c,
-                &self.charset,
-                self.blank_id,
-            ))
+            let g = ctc_greedy_decode(&logits, width, c, &self.charset, self.blank_id);
+            self.last_nbest = vec![(g.clone(), 0.0)];
+            Ok(g)
         } else {
             let nbest = self.nbest_from_logits(&logits, width);
+            self.last_nbest = nbest.clone();
             Ok(match &self.opts.lexicon {
                 Some(lex) if self.opts.lm_weight > 0.0 && nbest.len() > 1 => {
                     rescore_nbest(&nbest, lex, self.opts.lm_weight)
@@ -221,7 +230,9 @@ impl Recognizer for OnlineRecognizer {
         let Some((logits, width)) = self.strokes_logits(strokes)? else {
             return Ok(Vec::new());
         };
-        Ok(self.nbest_from_logits(&logits, width))
+        let nbest = self.nbest_from_logits(&logits, width);
+        self.last_nbest = nbest.clone();
+        Ok(nbest)
     }
 
     fn recognize(&mut self, img: &image::GrayImage) -> Result<String> {
@@ -234,6 +245,28 @@ impl Recognizer for OnlineRecognizer {
             None
         } else {
             Some(&self.last_feats)
+        }
+    }
+
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        if self.last_logits.is_empty() {
+            None
+        } else {
+            Some((
+                &self.last_logits,
+                self.last_width,
+                self.charset.len(),
+                &self.charset,
+                self.blank_id,
+            ))
+        }
+    }
+
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        if self.last_nbest.is_empty() {
+            None
+        } else {
+            Some(&self.last_nbest)
         }
     }
 
@@ -363,6 +396,61 @@ mod tests {
         let feats = rec.last_input_features().expect("features debug");
         assert_eq!(feats.len(), T_PER_STROKE * ink::FEATURE_F);
         assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+    }
+
+    /// `last_logits` / `last_nbest` exposés pour l'inspecteur de logits (debug) :
+    /// remplis à la reconnaissance, dims cohérents, N-best = [(greedy, 0)] en
+    /// mode glouton et top-1 == texte reconnu en mode beam.
+    #[test]
+    fn last_logits_et_nbest_exposes_apres_reconnaissance() {
+        let stroke = ink::Stroke {
+            points: (0..10)
+                .map(|i| ink::Point {
+                    x: i as f32 * 5.0,
+                    y: (i as f32 * 0.7).sin() * 20.0,
+                    t: i as f64 * 0.016,
+                    pressure: 0.8,
+                })
+                .collect(),
+        };
+        // Mode glouton.
+        let mut rec = OnlineRecognizer::load(
+            &fixture("model.onnx"),
+            &fixture("syms.txt"),
+            Box::new(MockRecognizer),
+            opts_greedy(),
+        )
+        .unwrap();
+        assert!(rec.last_logits().is_none());
+        assert!(rec.last_nbest().is_none());
+        let txt = rec.recognize_strokes(&[stroke.clone()]).unwrap();
+        let (d, t, c, cs, blank) = rec.last_logits().expect("logits exposés après reco");
+        assert_eq!(d.len(), t * c);
+        assert_eq!(c, cs.len());
+        assert!(blank < c);
+        let nb = rec.last_nbest().expect("nbest exposé après reco");
+        assert_eq!(nb.len(), 1); // glouton -> [(texte, 0.0)]
+        assert_eq!(nb[0].0, txt);
+        // Mode beam : le N-best exposé a pour top-1 le texte reconnu.
+        let mut rec2 = OnlineRecognizer::load(
+            &fixture("model.onnx"),
+            &fixture("syms.txt"),
+            Box::new(MockRecognizer),
+            DecodeOptions {
+                beam_size: 8,
+                nbest: 4,
+                lm_weight: 0.0,
+                lexicon: None,
+                char_lm_weight: 0.0,
+                char_lm: None,
+            },
+        )
+        .unwrap();
+        let txt2 = rec2.recognize_strokes(&[stroke]).unwrap();
+        let nb2 = rec2.last_nbest().expect("nbest exposé (beam)");
+        assert!(!nb2.is_empty());
+        assert_eq!(nb2[0].0, txt2);
+        assert!(rec2.last_logits().is_some());
     }
 
     /// Le décodage online applique le même pipeline que le CRNN image : avec

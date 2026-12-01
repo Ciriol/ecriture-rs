@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use eframe::egui;
 use ecriture_rs::digits::DigitClassifier;
 use ecriture_rs::ink::{self, Point, Stroke};
+use ecriture_rs::logview::{self, LogitsView};
 use ecriture_rs::pipeline::{PipelineState, Step};
 use ecriture_rs::recognizer::{
     CrnnRecognizer, DecodeOptions, DigitRecognizer, HybridRecognizer, MockRecognizer, Norm,
@@ -61,6 +62,12 @@ struct InkApp {
     /// Features de trajectoire `[T, 8]` envoyées au modèle online lors de la
     /// dernière reconnaissance (mode debug) : positions normalisées en tête.
     debug_feats: Option<Vec<f32>>,
+    /// Inspecteur de logits (heatmap T×C + diagnostic CTC), rempli à la
+    /// dernière reconnaissance (mode debug) depuis `Recognizer::last_logits`
+    /// + `last_nbest` (voir `logview::LogitsView`, note vault 10.2).
+    logits_view: Option<LogitsView>,
+    /// Le panneau de l'inspecteur de logits est-il ouvert (panneau workflow) ?
+    logits_open: bool,
     /// Réception des événements du stylet lus via evdev.
     tablet_rx: Option<Receiver<TabletEvent>>,
     /// Compteur d'événements tablette reçus (pour le mode debug).
@@ -297,6 +304,9 @@ struct WorkflowViewer<'a> {
     backend: BackendKind,
     /// Le classifieur de chiffres est-il dans la pile (HybridRecognizer) ?
     digits_in_pile: bool,
+    /// Ouvrir l'inspecteur de logits (heatmap T×C) — set par le menu du nœud
+    /// « Beam CTC ».
+    logits_open: &'a mut bool,
 }
 
 impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
@@ -445,6 +455,12 @@ impl SnarlViewer<NodeData> for WorkflowViewer<'_> {
             self.state.toggle(step);
             ui.close();
         }
+        // Le nœud « Beam CTC » ouvre l'inspecteur de logits (heatmap T×C,
+        // diagnostic CTC — note vault 10.2).
+        if step == Step::BeamCtc && ui.button("Inspecter les logits (heatmap)").clicked() {
+            *self.logits_open = true;
+            ui.close();
+        }
     }
 }
 
@@ -519,6 +535,8 @@ impl InkApp {
             debug_info: String::new(),
             debug_img: None,
             debug_feats: None,
+            logits_view: None,
+            logits_open: false,
             tablet_rx,
             tablet_count: 0,
             model_sources,
@@ -1027,6 +1045,8 @@ impl InkApp {
                 .recognizer
                 .last_input_features()
                 .map(|f| f.to_vec());
+            // Inspecteur de logits : derniers logits [T, C] + N-best du modèle.
+            self.logits_view = LogitsView::from_recognizer(self.recognizer.as_ref());
             self.update_pipeline_trace();
         }
     }
@@ -1128,7 +1148,15 @@ impl InkApp {
                     }
                 }
                 Step::Model => format!("{model_label} · in: {model_in}"),
-                Step::BeamCtc => format!("beam={} · nbest={}", eff.beam_size, eff.nbest),
+                Step::BeamCtc => {
+                    // Le nœud Beam CTC pointe aussi vers l'inspecteur de logits.
+                    let lg = self
+                        .logits_view
+                        .as_ref()
+                        .map(|v| format!(" · logits {}×{}", v.t, v.c))
+                        .unwrap_or_default();
+                    format!("beam={} · nbest={}{lg}", eff.beam_size, eff.nbest)
+                }
                 Step::CharLm => format!("poids {:.2}", eff.char_lm_weight),
                 Step::Lexicon => format!(
                     "poids {:.2} · {}",
@@ -1248,6 +1276,7 @@ impl InkApp {
                                 }
                             }
                         }
+                        ui.checkbox(&mut self.logits_open, "logits");
                         ui.label(
                             egui::RichText::new(
                                 "Ctrl+Z = annuler · case du nœud ou clic droit = activer/désactiver",
@@ -1260,6 +1289,7 @@ impl InkApp {
                     let ctrl_z = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
                     let backend = self.backend;
                     let digits_in_pile = self.digits_in_pile();
+                    let logits_open = &mut self.logits_open;
                     let PipelineUi {
                         state,
                         snarl,
@@ -1273,11 +1303,19 @@ impl InkApp {
                             model_label: &model_label,
                             backend,
                             digits_in_pile,
+                            logits_open,
                         },
                         ui,
                     );
                     if ctrl_z {
                         state.undo();
+                    }
+                    // Inspecteur de logits (heatmap T×C + diagnostic CTC), sous le
+                    // graphe : ouvert via la case « logits » ou le menu du nœud
+                    // « Beam CTC » (note vault 10.2).
+                    if *logits_open {
+                        ui.separator();
+                        draw_logits_inspector(ui, self.logits_view.as_ref());
                     }
                 });
         }
@@ -1549,6 +1587,226 @@ fn draw_debug_view(ui: &mut egui::Ui, feats: Option<&[f32]>, img: Option<&egui::
                 .small()
                 .color(egui::Color32::GRAY),
         );
+    }
+}
+
+/// Panneau de l'inspecteur de logits (note vault 10.2) : heatmap T×C + chemin
+/// argmax, flags diagnostiques CTC, comparatif glouton vs N-best du beam.
+fn draw_logits_inspector(ui: &mut egui::Ui, view: Option<&LogitsView>) {
+    match view {
+        None => {
+            ui.label(
+                egui::RichText::new(
+                    "inspecteur de logits : pas encore de logits — tracez puis reconnaissez",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
+        }
+        Some(v) => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(340.0)
+                .show(ui, |ui| {
+                    draw_logits_heatmap(ui, v);
+                    ui.separator();
+                    draw_logit_flags(ui, v);
+                    ui.separator();
+                    draw_nbest_compare(ui, v);
+                });
+        }
+    }
+}
+
+/// Heatmap des logits `[T, C]` : une cellule par (pas de temps, classe),
+/// échelle de couleur globale (min..max), ligne du blank en gris, chemin
+/// argmax en points blancs, cellules en hésitation encadrées en rouge.
+/// Au survol : tooltip t/c/logit + top-k du pas de temps.
+fn draw_logits_heatmap(ui: &mut egui::Ui, v: &LogitsView) {
+    let blank_ch = v.charset.get(v.blank_id).copied().unwrap_or('\u{0}');
+    let blank_desc = if blank_ch == '\u{0}' {
+        format!("#{}", v.blank_id)
+    } else {
+        format!("#{} '{blank_ch}'", v.blank_id)
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "logits [{}×{}] · blank={} · glouton : \"{}\"",
+            v.t, v.c, blank_desc, v.greedy_text
+        ))
+        .small()
+        .monospace(),
+    );
+    let (lo, hi) = v
+        .logits
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    let span = (hi - lo).max(1e-6);
+    let w = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 200.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+    let cell_w = rect.width() / v.t.max(1) as f32;
+    let cell_h = rect.height() / v.c.max(1) as f32;
+    for t in 0..v.t {
+        for c in 0..v.c {
+            let x = (v.logits[t * v.c + c] - lo) / span;
+            let color = if c == v.blank_id {
+                egui::Color32::from_gray((40.0 + 160.0 * x) as u8)
+            } else {
+                // jet simplifié : froid (bleu) -> chaud (rouge)
+                egui::Color32::from_rgb(
+                    (x * 255.0) as u8,
+                    ((1.0 - (x - 0.5).abs() * 2.0).max(0.0) * 200.0) as u8,
+                    ((1.0 - x) * 255.0) as u8,
+                )
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    rect.min + egui::vec2(t as f32 * cell_w, c as f32 * cell_h),
+                    egui::vec2(cell_w + 0.5, cell_h + 0.5),
+                ),
+                0.0,
+                color,
+            );
+        }
+    }
+    // Chemin argmax (ce que voit le glouton) : un point blanc par pas de temps.
+    for (t, &c) in v.argmax_path.iter().enumerate() {
+        let p = rect.min + egui::vec2((t as f32 + 0.5) * cell_w, (c as f32 + 0.5) * cell_h);
+        painter.circle_filled(p, (cell_w.min(cell_h) * 0.5).max(1.0), egui::Color32::WHITE);
+    }
+    // Hésitations top-1/top-2 : cellule encadrée en rouge.
+    for f in &v.flags {
+        if let logview::LogitFlag::Hesitation { t, a, .. } = f {
+            let cell = egui::Rect::from_min_size(
+                rect.min + egui::vec2(*t as f32 * cell_w, *a as f32 * cell_h),
+                egui::vec2(cell_w, cell_h),
+            );
+            painter.rect_stroke(
+                cell,
+                0.0,
+                egui::Stroke::new(1.0, egui::Color32::RED),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    // Au survol : t, c, logit et top-k du pas de temps.
+    if let Some(pos) = resp.hover_pos() {
+        let t = (((pos.x - rect.left()) / cell_w).floor() as i32).clamp(0, v.t as i32 - 1) as usize;
+        let c = (((pos.y - rect.top()) / cell_h).floor() as i32).clamp(0, v.c as i32 - 1) as usize;
+        let logit = v.logits[t * v.c + c];
+        let ch = v
+            .charset
+            .get(c)
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| format!("#{c}"));
+        resp.on_hover_ui_at_pointer(|ui| {
+            ui.label(format!("t={t} · c={c} ({ch}) · logit={logit:.2}"));
+            for (cid, l) in &v.topk[t] {
+                let cc = v
+                    .charset
+                    .get(*cid)
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| format!("#{cid}"));
+                ui.label(format!("  {cc}: {l:.2}"));
+            }
+        });
+    }
+}
+
+/// Flags diagnostiques CTC (hésitations, dédoublons, plages sans blank, beam
+/// vs glouton) avec leurs compteurs exacts.
+fn draw_logit_flags(ui: &mut egui::Ui, v: &LogitsView) {
+    ui.label(
+        egui::RichText::new(format!(
+            "diagnostic CTC : {} hésitation(s) · {} dédoublonné(s) · {} plage(s) sans blank (top-3)",
+            v.n_hesitation, v.n_dedup, v.n_blank_cold
+        ))
+        .small()
+        .strong(),
+    );
+    for f in v.flags.iter().take(12) {
+        let (txt, color) = match f {
+            logview::LogitFlag::Hesitation { .. } => {
+                (f.describe(&v.charset), egui::Color32::from_rgb(255, 120, 40))
+            }
+            logview::LogitFlag::Dedup { .. } => (f.describe(&v.charset), egui::Color32::YELLOW),
+            logview::LogitFlag::BlankCold { .. } => {
+                (f.describe(&v.charset), egui::Color32::LIGHT_BLUE)
+            }
+            logview::LogitFlag::BeamRecovered { .. } => {
+                (f.describe(&v.charset), egui::Color32::LIGHT_GREEN)
+            }
+        };
+        ui.label(egui::RichText::new(txt).small().monospace().color(color));
+    }
+    if v.flags.len() > 12 {
+        ui.label(
+            egui::RichText::new(format!("… et {} autre(s)", v.flags.len() - 12))
+                .small()
+                .color(egui::Color32::GRAY),
+        );
+    }
+}
+
+/// Comparatif glouton vs N-best du beam : pour chaque hypothèse, diff
+/// préfixe/suffixe avec le glouton (rouge = présent dans le glouton mais pas
+/// dans l'hypothèse, vert = ajouté par l'hypothèse).
+fn draw_nbest_compare(ui: &mut egui::Ui, v: &LogitsView) {
+    ui.label(
+        egui::RichText::new(format!(
+            "glouton ({} car.) : \"{}\"",
+            v.greedy_text.chars().count(),
+            v.greedy_text
+        ))
+        .small()
+        .monospace(),
+    );
+    if v.nbest.is_empty() {
+        ui.label(
+            egui::RichText::new("pas de N-best (beam = 1 ?)")
+                .small()
+                .color(egui::Color32::GRAY),
+        );
+        return;
+    }
+    let text_col = ui.visuals().text_color();
+    let mono = |color: egui::Color32| egui::TextFormat {
+        font_id: egui::FontId::monospace(11.0),
+        color,
+        ..Default::default()
+    };
+    for (i, (txt, score)) in v.nbest.iter().take(8).enumerate() {
+        ui.label(
+            egui::RichText::new(format!(
+                "#{} · score CTC {:+.2} · {} car.",
+                i + 1,
+                score,
+                txt.chars().count()
+            ))
+            .small()
+            .monospace(),
+        );
+        let (pre, gmid, bmid, suf) = logview::char_diff(&v.greedy_text, txt);
+        let mut job_g = egui::text::LayoutJob::default();
+        job_g.append("glouton \"", 0.0, mono(text_col));
+        job_g.append(&pre, 0.0, mono(text_col));
+        if !gmid.is_empty() {
+            job_g.append(&gmid, 0.0, mono(egui::Color32::RED));
+        }
+        job_g.append(&suf, 0.0, mono(text_col));
+        job_g.append("\"", 0.0, mono(text_col));
+        ui.label(job_g);
+        let mut job_b = egui::text::LayoutJob::default();
+        job_b.append("hyp.  \"", 0.0, mono(text_col));
+        job_b.append(&pre, 0.0, mono(text_col));
+        if !bmid.is_empty() {
+            job_b.append(&bmid, 0.0, mono(egui::Color32::GREEN));
+        }
+        job_b.append(&suf, 0.0, mono(text_col));
+        job_b.append("\"", 0.0, mono(text_col));
+        ui.label(job_b);
     }
 }
 
@@ -2621,6 +2879,96 @@ mod tests {
         // La trace des nœuds a été remplie (ex. nœud Entrée : « 1 strokes »).
         run_frame(&mut app, &ctx, vec![]);
         assert!(app.pipeline.snarl.nodes().any(|n| !n.info.is_empty()));
+    }
+
+    /// Reconnaisseur bouchon exposant des logits `[T, C]` + N-best fixés, pour
+    /// tester l'inspecteur de logits (note vault 10.2).
+    struct StubLogits {
+        logits: Vec<f32>,
+        charset: Vec<char>,
+        nbest: Vec<(String, f64)>,
+    }
+
+    impl Recognizer for StubLogits {
+        fn recognize(&mut self, _img: &image::GrayImage) -> anyhow::Result<String> {
+            Ok("ab".to_string())
+        }
+        fn recognize_strokes(&mut self, _strokes: &[Stroke]) -> anyhow::Result<String> {
+            Ok("ab".to_string())
+        }
+        fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+            Some((&self.logits, 4, 4, &self.charset, 0))
+        }
+        fn last_nbest(&self) -> Option<&[(String, f64)]> {
+            Some(&self.nbest)
+        }
+    }
+
+    /// L'inspecteur de logits se remplit à la reconnaissance (via
+    /// `Recognizer::last_logits`/`last_nbest`) et le panneau workflow le rend
+    /// sans panique (heatmap, flags, comparatif greedy/beam).
+    #[test]
+    fn inspecteur_logits_se_remplit_et_rend_sans_panique() {
+        let ctx = egui::Context::default();
+        // Logits [4, 4] : chemin argmax a, a, blank, b -> glouton "ab",
+        // dédoublonnage de 'a' au t=1.
+        let mut logits = vec![-5.0f32; 16];
+        logits[0 * 4 + 1] = 5.0;
+        logits[1 * 4 + 1] = 5.0;
+        logits[2 * 4 + 0] = 5.0;
+        logits[3 * 4 + 2] = 5.0;
+        let stub = StubLogits {
+            logits,
+            charset: vec!['\u{0}', 'a', 'b', 'c'],
+            nbest: vec![("ab".to_string(), -1.0), ("ac".to_string(), -2.0)],
+        };
+        let src = ModelSource::Repo("Sachin-0001/crnn-iam-handwriting".into());
+        let mut app = InkApp::with_tablet_rx(
+            Box::new(stub),
+            "stub logits".to_string(),
+            model_choices(&src),
+            0,
+            Config::default(),
+            DecodeOptions::default(),
+            None,
+        );
+        app.debug = true;
+        app.wf_open = true;
+        app.logits_open = true;
+        // Trace un stroke à la souris puis reconnaît : l'inspecteur se remplit.
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(300.0, 300.0)),
+                ptr_button(egui::pos2(300.0, 300.0), true),
+            ],
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(360.0, 330.0)),
+                ptr_button(egui::pos2(360.0, 330.0), false),
+            ],
+        );
+        app.recognize_all();
+        let v = app.logits_view.as_ref().expect("logits_view rempli après reco");
+        assert_eq!((v.t, v.c), (4, 4));
+        assert_eq!(v.greedy_text, "ab");
+        assert_eq!(v.argmax_path, vec![1, 1, 0, 2]);
+        assert_eq!(v.nbest.len(), 2);
+        assert!(v.n_dedup >= 1, "'a' répété au t=1 -> dédoublonné");
+        // Le panneau workflow + l'inspecteur rendent sans panique, y compris
+        // avec un survol au-dessus de la heatmap (tooltip top-k).
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(500.0, 180.0))]);
+        run_frame(&mut app, &ctx, vec![]);
+        // Le nœud « Beam CTC » affiche les dims des logits dans sa trace.
+        assert!(app
+            .pipeline
+            .snarl
+            .nodes()
+            .any(|n| n.step == Step::BeamCtc && n.info.contains("logits 4×4")));
     }
 
     #[test]

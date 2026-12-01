@@ -135,6 +135,9 @@ pub struct FusionRecognizer {
     pub weights: FusionWeights,
     /// Dernières N-best brutes des deux branches (image, online), pour le debug.
     last_nbest: Option<(Vec<(String, f64)>, Vec<(String, f64)>)>,
+    /// Dernière liste N-best **combinée** (résultat de `fuse_nbest`), exposée
+    /// pour l'inspecteur de logits (comparaison greedy/beam).
+    last_fused: Vec<(String, f64)>,
 }
 
 impl FusionRecognizer {
@@ -150,6 +153,7 @@ impl FusionRecognizer {
             opts,
             weights,
             last_nbest: None,
+            last_fused: Vec::new(),
         };
         // Propage les options de décodage aux deux branches (beam, N-best,
         // LM de caractères construits depuis le lexique par chaque branche).
@@ -194,12 +198,27 @@ impl Recognizer for FusionRecognizer {
             self.opts.lm_weight,
             &self.weights,
         );
+        self.last_fused = ranked.clone();
         self.last_nbest = Some((a, b));
         Ok(ranked)
     }
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.image.last_input_image()
+    }
+
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        // En fusion, les deux branches produisent des logits : on expose ceux
+        // de la branche online (primaire), sinon ceux de la branche image.
+        self.online.last_logits().or_else(|| self.image.last_logits())
+    }
+
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        if self.last_fused.is_empty() {
+            None
+        } else {
+            Some(&self.last_fused)
+        }
     }
 
     fn last_input_features(&self) -> Option<&[f32]> {

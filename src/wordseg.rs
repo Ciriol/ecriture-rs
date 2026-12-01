@@ -334,6 +334,14 @@ impl Recognizer for WordSegRecognizer {
         self.inner.last_input_image()
     }
 
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        self.inner.last_logits()
+    }
+
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        self.inner.last_nbest()
+    }
+
     fn set_decode_options(&mut self, opts: &crate::recognizer::DecodeOptions) {
         self.inner.set_decode_options(opts);
     }

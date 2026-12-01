@@ -45,6 +45,21 @@ pub trait Recognizer: Send {
         None
     }
 
+    /// Derniers logits `[T, C]` produits par le modèle à la dernière
+    /// reconnaissance, avec le charset et l'index du blank — pour l'inspecteur
+    /// de heatmap (mode debug, `logview::LogitsView`). Retourne
+    /// `(data, T, C, charset, blank_id)`. `None` par défaut (mock, LR chiffres…).
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        None
+    }
+
+    /// Dernier N-best décodé (hypothèses du beam CTC avant rescoring lexique ;
+    /// `[(greedy, 0.0)]` en mode glouton) — pour la comparaison greedy/beam de
+    /// l'inspecteur de logits. `None` par défaut.
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        None
+    }
+
     /// Reconnaissance de trajectoires (online). Par défaut : rendu en image
     /// puis `recognize` (baseline CRNN). Un modèle de séquences (LRU/transformer
     /// sur features [1, T, F]) surchargera cette méthode.
@@ -356,6 +371,14 @@ pub struct CrnnRecognizer {
     opts: DecodeOptions,
     /// Image envoyée au modèle lors du dernier appel (après resize), pour le debug.
     last_input: Option<GrayImage>,
+    /// Derniers logits `[T*C]` + dims produits par le modèle (inspecteur de
+    /// logits en mode debug, `logview::LogitsView`).
+    last_logits: Vec<f32>,
+    last_t: usize,
+    last_c: usize,
+    /// Dernier N-best décodé (avant rescoring lexique ; `[(greedy, 0.0)]` en
+    /// mode glouton) — comparaison greedy/beam de l'inspecteur.
+    last_nbest: Vec<(String, f64)>,
 }
 
 impl CrnnRecognizer {
@@ -413,6 +436,10 @@ impl CrnnRecognizer {
             norm,
             opts,
             last_input: None,
+            last_logits: Vec::new(),
+            last_t: 0,
+            last_c: 0,
+            last_nbest: Vec::new(),
         })
     }
 
@@ -452,6 +479,10 @@ impl CrnnRecognizer {
             norm: Norm::NegOneOne, // inutilisé pour doctR
             opts,
             last_input: None,
+            last_logits: Vec::new(),
+            last_t: 0,
+            last_c: 0,
+            last_nbest: Vec::new(),
         })
     }
 
@@ -479,6 +510,10 @@ impl CrnnRecognizer {
             norm: Norm::ZeroOne, // inutilisé pour pylaia
             opts,
             last_input: None,
+            last_logits: Vec::new(),
+            last_t: 0,
+            last_c: 0,
+            last_nbest: Vec::new(),
         })
     }
 
@@ -507,12 +542,16 @@ impl CrnnRecognizer {
 
     /// Décodage d'une séquence de log-probabilités [T, C] : beam CTC N-best
     /// (avec shallow fusion du LM de caractères si activé) puis rescoring
-    /// par le lexique de mots si activé.
-    fn decode(&self, flat: &[f32], t: usize, c: usize) -> String {
+    /// par le lexique de mots si activé. Mémorise le N-best décodé
+    /// (`last_nbest`) pour l'inspecteur de logits (debug).
+    fn decode(&mut self, flat: &[f32], t: usize, c: usize) -> String {
         if self.opts.beam_size <= 1 {
-            return ctc_greedy_decode(flat, t, c, &self.charset, self.blank_id);
+            let g = ctc_greedy_decode(flat, t, c, &self.charset, self.blank_id);
+            self.last_nbest = vec![(g.clone(), 0.0)];
+            return g;
         }
         let nbest = self.decode_nbest(flat, t, c);
+        self.last_nbest = nbest.clone();
         match &self.opts.lexicon {
             Some(lex) if self.opts.lm_weight > 0.0 && nbest.len() > 1 => {
                 rescore_nbest(&nbest, lex, self.opts.lm_weight)
@@ -522,6 +561,7 @@ impl CrnnRecognizer {
     }
 
     /// Prétraitement + inférence sur une image : logits aplatis [T*C] + (T, C).
+    /// Mémorise les logits (`last_logits`) pour l'inspecteur de heatmap (debug).
     fn forward_image(&mut self, img: &GrayImage) -> Result<(Vec<f32>, usize, usize)> {
         let input = self.image_to_tensor(img)?;
         let logits = match &self.backend {
@@ -537,6 +577,9 @@ impl CrnnRecognizer {
             .context("aplatissement des logits")?
             .to_vec1::<f32>()
             .context("conversion f32")?;
+        self.last_logits = flat.clone();
+        self.last_t = t;
+        self.last_c = c;
         Ok((flat, t, c))
     }
 
@@ -641,6 +684,28 @@ impl Recognizer for CrnnRecognizer {
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.last_input.as_ref()
+    }
+
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        if self.last_logits.is_empty() {
+            None
+        } else {
+            Some((
+                &self.last_logits,
+                self.last_t,
+                self.last_c,
+                &self.charset,
+                self.blank_id,
+            ))
+        }
+    }
+
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        if self.last_nbest.is_empty() {
+            None
+        } else {
+            Some(&self.last_nbest)
+        }
     }
 
     fn set_decode_options(&mut self, opts: &DecodeOptions) {
@@ -782,6 +847,14 @@ impl Recognizer for HybridRecognizer {
 
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.inner.last_input_image()
+    }
+
+    fn last_logits(&self) -> Option<(&[f32], usize, usize, &[char], usize)> {
+        self.inner.last_logits()
+    }
+
+    fn last_nbest(&self) -> Option<&[(String, f64)]> {
+        self.inner.last_nbest()
     }
 
     fn set_decode_options(&mut self, opts: &DecodeOptions) {

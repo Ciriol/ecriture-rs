@@ -1737,6 +1737,14 @@ struct Config {
     /// Segmente la ligne en mots (scale-space, inspiré de
     /// githubharald/WordDetector) et reconnaît chaque mot séparément.
     word_seg: bool,
+    /// Fusion tardive des N-best des deux branches (image CRNN + trajectoires
+    /// online rten) : `recognize_strokes` fusionne alors les deux N-best au
+    /// lieu de ne garder que la branche online (voir src/fusion.rs).
+    fusion: bool,
+    /// Poids de la branche image dans la fusion tardive.
+    fusion_img_weight: f64,
+    /// Poids de la branche online dans la fusion tardive.
+    fusion_online_weight: f64,
 }
 
 /// Source du classifieur de chiffres isolés (régression logistique MNIST).
@@ -1781,6 +1789,9 @@ impl Default for Config {
             digits_threshold: 0.85,
             renderer: RendererChoice::Wgpu,
             word_seg: false,
+            fusion: false,
+            fusion_img_weight: 1.0,
+            fusion_online_weight: 1.0,
         }
     }
 }
@@ -2200,10 +2211,18 @@ fn build_recognizer(
     // shallow fusion (--char-lm-weight).
     let lex_on = opts.lexicon.is_some() && opts.lm_weight > 0.0;
     let lm_on = opts.char_lm_weight > 0.0 && opts.lexicon.is_some();
+    // --fusion : fusion tardive des N-best branche image (rec) + branche
+    // online (rten) ; sans --fusion, la pile reste [online] sur [rec] et
+    // recognize_strokes ne passe que par le modèle de trajectoires.
+    let fusion_weights = ecriture_rs::fusion::FusionWeights {
+        image: cfg.fusion_img_weight,
+        online: cfg.fusion_online_weight,
+        ..Default::default()
+    };
     match ecriture_rs::online::OnlineRecognizer::prepare(
         &onnx_path,
         std::path::Path::new(&syms),
-        opts,
+        opts.clone(),
     ) {
         Ok(parts) => {
             desc.push_str(&format!(" · online rten {onnx}"));
@@ -2213,11 +2232,31 @@ fn build_recognizer(
             if lm_on {
                 desc.push_str(" · LM char");
             }
-            (
-                Box::new(ecriture_rs::online::OnlineRecognizer::new(parts, rec)),
-                desc,
-                online_info,
-            )
+            if cfg.fusion {
+                desc.push_str(&format!(
+                    " · FUSION tardive (image×{} + online×{})",
+                    cfg.fusion_img_weight, cfg.fusion_online_weight
+                ));
+                (
+                    Box::new(ecriture_rs::fusion::FusionRecognizer::new(
+                        rec,
+                        Box::new(ecriture_rs::online::OnlineRecognizer::new(
+                            parts,
+                            Box::new(MockRecognizer),
+                        )),
+                        opts,
+                        fusion_weights,
+                    )),
+                    desc,
+                    online_info,
+                )
+            } else {
+                (
+                    Box::new(ecriture_rs::online::OnlineRecognizer::new(parts, rec)),
+                    desc,
+                    online_info,
+                )
+            }
         }
         Err(e) => {
             // .onnx illisible : on garde le reconnaisseur de base (CRNN/mock)
@@ -2246,6 +2285,11 @@ fn usage_exit() -> ! {
          \x20         sans option : ~/.cache/ecriture-rs/online/model.onnx (réentraîné,\n\
          \x20         prioritaire) puis assets/online/model.onnx embarqué dans le dépôt ;\n\
          \x20         syms.txt par défaut à côté du .onnx ; l'image reste sur le CRNN.\n\
+         --fusion : fusion tardive des N-best des deux branches (image CRNN +\n\
+         \x20         trajectoires online) au lieu de la seule branche online pour\n\
+         \x20         recognize_strokes (src/fusion.rs) ; nécessite un modèle online.\n\
+         --fusion-img-weight F : poids de la branche image dans la fusion (défaut 1.0).\n\
+         --fusion-online-weight F : poids de la branche online (défaut 1.0).\n\
          --digits auto|off|PATH : classifieur de chiffres isolés (LR softmax MNIST,\n\
          \x20         poids embarqués assets/digits-lr.f32) ; un glyphe isolé dont la\n\
          \x20         confiance >= --digits-threshold (défaut 0.85) est reconnu comme\n\
@@ -2378,6 +2422,19 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Config {
                     .unwrap_or_else(|| usage_exit())
             }
             "--word-seg" => cfg.word_seg = true,
+            "--fusion" => cfg.fusion = true,
+            "--fusion-img-weight" => {
+                cfg.fusion_img_weight = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| usage_exit())
+            }
+            "--fusion-online-weight" => {
+                cfg.fusion_online_weight = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| usage_exit())
+            }
             "--renderer" => {
                 cfg.renderer = match args.next().as_deref() {
                     Some("glow") => RendererChoice::Glow,
@@ -2449,6 +2506,12 @@ fn main() -> eframe::Result<()> {
         cfg.digits,
         cfg.digits_threshold,
     );
+    if cfg.fusion {
+        eprintln!(
+            "fusion tardive: image={} online={}",
+            cfg.fusion_img_weight, cfg.fusion_online_weight
+        );
+    }
     let decode_opts = DecodeOptions {
         beam_size: cfg.beam,
         nbest: cfg.nbest,
@@ -2723,6 +2786,59 @@ mod tests {
         assert_eq!(cfg.char_lm_weight, 0.0);
         let cfg = parse_args_from(["--char-lm-weight".into(), "1.5".into()].into_iter());
         assert!((cfg.char_lm_weight - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_args_fusion() {
+        // défaut : fusion désactivée, poids 1.0/1.0
+        let cfg = parse_args_from([].into_iter());
+        assert!(!cfg.fusion);
+        assert_eq!(cfg.fusion_img_weight, 1.0);
+        assert_eq!(cfg.fusion_online_weight, 1.0);
+        let cfg = parse_args_from(
+            [
+                "--fusion".into(),
+                "--fusion-img-weight".into(),
+                "0.5".into(),
+                "--fusion-online-weight".into(),
+                "2.0".into(),
+            ]
+            .into_iter(),
+        );
+        assert!(cfg.fusion);
+        assert!((cfg.fusion_img_weight - 0.5).abs() < 1e-9);
+        assert!((cfg.fusion_online_weight - 2.0).abs() < 1e-9);
+    }
+
+    /// --fusion : la pile devient FusionRecognizer (branche image + branche
+    /// online rten) ; même avec un CRNN illisible (mock en branche image),
+    /// recognize_strokes fusionne les N-best des deux branches sans erreur.
+    #[test]
+    fn build_recognizer_fusion_tardive() {
+        let mut cfg = Config::default();
+        cfg.fusion = true;
+        let src = ModelSource::Local(PathBuf::from("/nonexistent/model.pth"));
+        let (mut rec, desc, online) =
+            build_recognizer(&src, &cfg, DecodeOptions::default(), &candle_core::Device::Cpu);
+        assert!(online.is_some(), "online embarqué actif malgré l'erreur CRNN");
+        assert!(desc.contains("FUSION"), "desc={desc}");
+        assert_eq!(rec.recognize_strokes(&[]).unwrap(), "");
+        // Un stroke : les deux branches tournent (mock image + online rten).
+        use ecriture_rs::ink::Point;
+        let mut s = ecriture_rs::ink::Stroke::new();
+        for i in 0..10 {
+            s.push(Point {
+                x: i as f32 * 5.0,
+                y: 10.0,
+                t: i as f64 * 0.016,
+                pressure: 0.8,
+            });
+        }
+        let out = rec.recognize_strokes(&[s.clone()]).unwrap();
+        let out2 = rec.recognize_strokes(&[s]).unwrap();
+        assert_eq!(out, out2, "fusion déterministe");
+        // Options propagées à chaud (graphe workflow du mode debug).
+        rec.set_decode_options(&DecodeOptions::default());
     }
 
     #[test]

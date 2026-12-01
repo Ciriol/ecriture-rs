@@ -150,15 +150,49 @@ impl OnlineRecognizer {
     }
 }
 
-impl Recognizer for OnlineRecognizer {
-    fn recognize_strokes(&mut self, strokes: &[ink::Stroke]) -> Result<String> {
+impl OnlineRecognizer {
+    /// Features + logits du modèle de trajectoires pour des strokes
+    /// (`None` si aucun point). Pose `last_feats` pour le debug UI.
+    fn strokes_logits(&mut self, strokes: &[ink::Stroke]) -> Result<Option<(Vec<f32>, usize)>> {
         let feats = ink::strokes_to_features(strokes, T_PER_STROKE);
         let t = feats.len() / ink::FEATURE_F;
         if t == 0 {
-            return Ok(String::new());
+            return Ok(None);
         }
         self.last_feats = feats.clone();
         let (logits, width) = self.logits(&feats, t)?;
+        Ok(Some((logits, width)))
+    }
+
+    /// N-best brut (avant rescoring lexique) sur des logits [T, C] : beam CTC
+    /// avec shallow fusion du LM de caractères si activé ; scores = log-prob CTC.
+    /// Le beam vaut au moins 1 pour que le score soit une vraie log-prob même
+    /// en mode glouton (utile à la fusion tardive).
+    fn nbest_from_logits(&self, logits: &[f32], width: usize) -> Vec<(String, f64)> {
+        let c = self.charset.len();
+        let lm = self
+            .opts
+            .char_lm
+            .as_ref()
+            .map(|l| (l, self.opts.char_lm_weight));
+        ctc_beam_decode_nbest_lm(
+            logits,
+            width,
+            c,
+            &self.charset,
+            self.opts.beam_size.max(1),
+            self.opts.nbest.max(1),
+            self.blank_id,
+            lm,
+        )
+    }
+}
+
+impl Recognizer for OnlineRecognizer {
+    fn recognize_strokes(&mut self, strokes: &[ink::Stroke]) -> Result<String> {
+        let Some((logits, width)) = self.strokes_logits(strokes)? else {
+            return Ok(String::new());
+        };
         let c = self.charset.len();
         // Décodage identique au chemin CRNN image (CrnnRecognizer::decode) :
         // beam CTC N-best avec shallow fusion du LM de caractères, puis
@@ -172,21 +206,7 @@ impl Recognizer for OnlineRecognizer {
                 self.blank_id,
             ))
         } else {
-            let lm = self
-                .opts
-                .char_lm
-                .as_ref()
-                .map(|l| (l, self.opts.char_lm_weight));
-            let nbest = ctc_beam_decode_nbest_lm(
-                &logits,
-                width,
-                c,
-                &self.charset,
-                self.opts.beam_size,
-                self.opts.nbest,
-                self.blank_id,
-                lm,
-            );
+            let nbest = self.nbest_from_logits(&logits, width);
             Ok(match &self.opts.lexicon {
                 Some(lex) if self.opts.lm_weight > 0.0 && nbest.len() > 1 => {
                     rescore_nbest(&nbest, lex, self.opts.lm_weight)
@@ -194,6 +214,14 @@ impl Recognizer for OnlineRecognizer {
                 _ => nbest.into_iter().next().map(|(s, _)| s).unwrap_or_default(),
             })
         }
+    }
+
+    fn recognize_strokes_nbest(&mut self, strokes: &[ink::Stroke]) -> Result<Vec<(String, f64)>> {
+        // N-best brut (avant rescoring lexique) pour la fusion tardive.
+        let Some((logits, width)) = self.strokes_logits(strokes)? else {
+            return Ok(Vec::new());
+        };
+        Ok(self.nbest_from_logits(&logits, width))
     }
 
     fn recognize(&mut self, img: &image::GrayImage) -> Result<String> {

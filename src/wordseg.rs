@@ -324,6 +324,12 @@ impl Recognizer for WordSegRecognizer {
         Ok(words.join(" "))
     }
 
+    fn recognize_strokes_nbest(&mut self, strokes: &[Stroke]) -> Result<Vec<(String, f64)>> {
+        // En fusion tardive, la branche image expose le N-best du modèle de
+        // ligne complet (pas la segmentation mot par mot).
+        self.inner.recognize_strokes_nbest(strokes)
+    }
+
     fn last_input_image(&self) -> Option<&GrayImage> {
         self.inner.last_input_image()
     }

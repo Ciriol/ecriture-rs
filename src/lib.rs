@@ -7,6 +7,7 @@ pub mod charlm;
 pub mod digits;
 pub mod doctr;
 pub mod eval;
+pub mod fusion;
 pub mod ink;
 pub mod inkml;
 pub mod lexicon;

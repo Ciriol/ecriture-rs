@@ -53,6 +53,16 @@ pub trait Recognizer: Send {
         self.recognize(&img)
     }
 
+    /// N-best (texte, log-probabilité CTC) pour des strokes, **avant** rescoring
+    /// lexique — utilisé par la fusion tardive de plusieurs branches
+    /// (`fusion::FusionRecognizer`). Par défaut : une seule hypothèse, le
+    /// résultat de `recognize_strokes` avec un score nul (branche non scorée).
+    /// Les modèles qui décodent en beam surchargent cette méthode pour
+    /// exposer leur vraie liste N-best.
+    fn recognize_strokes_nbest(&mut self, strokes: &[crate::ink::Stroke]) -> Result<Vec<(String, f64)>> {
+        Ok(vec![(self.recognize_strokes(strokes)?, 0.0)])
+    }
+
     /// Remplace les options de décodage **à chaud** (graphe workflow du mode
     /// debug : étapes activables/désactivables). Par défaut : ignoré.
     fn set_decode_options(&mut self, _opts: &DecodeOptions) {}
@@ -472,6 +482,29 @@ impl CrnnRecognizer {
         })
     }
 
+    /// N-best brut (avant rescoring lexique) d'une séquence de log-probabilités
+    /// [T, C] : beam CTC avec shallow fusion du LM de caractères si activé.
+    /// Les scores retournés sont les log-probabilités CTC pures. Utilisé par la
+    /// fusion tardive (`recognize_strokes_nbest`) ; le beam vaut au moins 1 pour
+    /// que le score soit une vraie log-prob même en mode glouton.
+    fn decode_nbest(&self, flat: &[f32], t: usize, c: usize) -> Vec<(String, f64)> {
+        let lm = self
+            .opts
+            .char_lm
+            .as_ref()
+            .map(|l| (l, self.opts.char_lm_weight));
+        ctc_beam_decode_nbest_lm(
+            flat,
+            t,
+            c,
+            &self.charset,
+            self.opts.beam_size.max(1),
+            self.opts.nbest.max(1),
+            self.blank_id,
+            lm,
+        )
+    }
+
     /// Décodage d'une séquence de log-probabilités [T, C] : beam CTC N-best
     /// (avec shallow fusion du LM de caractères si activé) puis rescoring
     /// par le lexique de mots si activé.
@@ -479,27 +512,32 @@ impl CrnnRecognizer {
         if self.opts.beam_size <= 1 {
             return ctc_greedy_decode(flat, t, c, &self.charset, self.blank_id);
         }
-        let lm = self
-            .opts
-            .char_lm
-            .as_ref()
-            .map(|l| (l, self.opts.char_lm_weight));
-        let nbest = ctc_beam_decode_nbest_lm(
-            flat,
-            t,
-            c,
-            &self.charset,
-            self.opts.beam_size,
-            self.opts.nbest,
-            self.blank_id,
-            lm,
-        );
+        let nbest = self.decode_nbest(flat, t, c);
         match &self.opts.lexicon {
             Some(lex) if self.opts.lm_weight > 0.0 && nbest.len() > 1 => {
                 rescore_nbest(&nbest, lex, self.opts.lm_weight)
             }
             _ => nbest.into_iter().next().map(|(s, _)| s).unwrap_or_default(),
         }
+    }
+
+    /// Prétraitement + inférence sur une image : logits aplatis [T*C] + (T, C).
+    fn forward_image(&mut self, img: &GrayImage) -> Result<(Vec<f32>, usize, usize)> {
+        let input = self.image_to_tensor(img)?;
+        let logits = match &self.backend {
+            Backend::Sachin(m) => m.forward(&input).context("inférence CRNN")?,
+            Backend::Doctr { model, .. } => model.forward(&input).context("inférence doctR")?,
+            Backend::Pylaia(m) => m.forward(&input).context("inférence PyLaIA")?,
+        };
+        // logits [1, T, C]
+        let dims = logits.dims();
+        let (t, c) = (dims[1], dims[2]);
+        let flat = logits
+            .flatten_all()
+            .context("aplatissement des logits")?
+            .to_vec1::<f32>()
+            .context("conversion f32")?;
+        Ok((flat, t, c))
     }
 
     fn image_to_tensor(&mut self, img: &GrayImage) -> Result<Tensor> {
@@ -581,20 +619,7 @@ impl CrnnRecognizer {
 
 impl Recognizer for CrnnRecognizer {
     fn recognize(&mut self, img: &GrayImage) -> Result<String> {
-        let input = self.image_to_tensor(img)?;
-        let logits = match &self.backend {
-            Backend::Sachin(m) => m.forward(&input).context("inférence CRNN")?,
-            Backend::Doctr { model, .. } => model.forward(&input).context("inférence doctR")?,
-            Backend::Pylaia(m) => m.forward(&input).context("inférence PyLaIA")?,
-        };
-        // logits [1, T, C]
-        let dims = logits.dims();
-        let (t, c) = (dims[1], dims[2]);
-        let flat = logits
-            .flatten_all()
-            .context("aplatissement des logits")?
-            .to_vec1::<f32>()
-            .context("conversion f32")?;
+        let (flat, t, c) = self.forward_image(img)?;
         Ok(self.decode(&flat, t, c))
     }
 
@@ -604,6 +629,14 @@ impl Recognizer for CrnnRecognizer {
         // scannée), au lieu d'un double rééchantillonnage dur 64 -> 32.
         let img = crate::ink::render_to_image(strokes, self.input_h * 2);
         self.recognize(&img)
+    }
+
+    fn recognize_strokes_nbest(&mut self, strokes: &[crate::ink::Stroke]) -> Result<Vec<(String, f64)>> {
+        // Même rendu que `recognize_strokes`, mais on récupère le N-best brut
+        // (avant rescoring lexique) pour la fusion tardive.
+        let img = crate::ink::render_to_image(strokes, self.input_h * 2);
+        let (flat, t, c) = self.forward_image(&img)?;
+        Ok(self.decode_nbest(&flat, t, c))
     }
 
     fn last_input_image(&self) -> Option<&GrayImage> {
@@ -739,6 +772,12 @@ impl Recognizer for HybridRecognizer {
             }
         }
         self.inner.recognize_strokes(strokes)
+    }
+
+    fn recognize_strokes_nbest(&mut self, strokes: &[crate::ink::Stroke]) -> Result<Vec<(String, f64)>> {
+        // En fusion tardive, la branche image doit exposer le N-best du modèle
+        // de ligne (CRNN), pas le routage glyphe isolé -> chiffres LR.
+        self.inner.recognize_strokes_nbest(strokes)
     }
 
     fn last_input_image(&self) -> Option<&GrayImage> {
@@ -959,6 +998,21 @@ mod tests {
         let mut rec = HybridRecognizer::new(Box::new(MockRecognizer), None, 0.85);
         assert!(!rec.digits_active());
         assert_eq!(rec.recognize_strokes(&stroke_vertical()).unwrap(), "[reconnaissance simulée]");
+    }
+
+    #[test]
+    fn nbest_par_defaut_enveloppe_le_resultat_unique() {
+        // Implémentation par défaut du trait : une seule hypothèse (score 0.0)
+        // = le texte de `recognize_strokes`.
+        let mut rec = MockRecognizer;
+        let nb = rec.recognize_strokes_nbest(&stroke_vertical()).unwrap();
+        assert_eq!(nb, vec![("[reconnaissance simulée]".to_string(), 0.0)]);
+        // HybridRecognizer forward le N-best vers le reconnaisseur interne
+        // (pas le routage glyphe isolé -> chiffres LR).
+        let mut h = HybridRecognizer::new(Box::new(MockRecognizer), None, 0.85);
+        let nb = h.recognize_strokes_nbest(&stroke_mot()).unwrap();
+        assert_eq!(nb.len(), 1);
+        assert_eq!(nb[0].0, "[reconnaissance simulée]");
     }
 
     #[test]

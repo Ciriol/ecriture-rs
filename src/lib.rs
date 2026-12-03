@@ -19,4 +19,5 @@ pub mod pintrace;
 pub mod pylaia;
 pub mod recognizer;
 pub mod tablet;
+pub mod wintrace;
 pub mod wordseg;

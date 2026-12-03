@@ -76,6 +76,13 @@ pub trait Recognizer: Send {
         None
     }
 
+    /// Trace pas à pas du dernier beam CTC décodé (top-k à pas de temps
+    /// échantillonnés, `wintrace::BeamStepTrace`) — journalisation du décodage
+    /// pour le mode debug. `None` par défaut (mock, mode glouton…).
+    fn last_beam_trace(&self) -> Option<&[crate::wintrace::BeamStepTrace]> {
+        None
+    }
+
     /// Trace des **sous-étapes** du prétraitement image (rendu brut → resize →
     /// normalisation, avec miniatures + histogrammes) à la dernière
     /// reconnaissance — pour l'inspecteur du pin « Rendu image » du graphe
@@ -195,6 +202,51 @@ pub fn ctc_beam_decode_nbest_lm(
     blank: usize,
     lm: Option<(&crate::charlm::CharLm, f64)>,
 ) -> Vec<(String, f64)> {
+    beam_impl(logits, width, height, charset, beam_size, nbest, blank, lm, None)
+}
+
+/// Variante **tracée** de [`ctc_beam_decode_nbest_lm`] : journalise en plus le
+/// top-k du beam à pas de temps échantillonnés (tous les `trace_every` pas et
+/// au dernier), pour le débogage du décodage CTC (voir
+/// `wintrace::BeamStepTrace`). Retourne `(N-best, trace pas à pas)` ; le N-best
+/// est strictement identique à la version non tracée.
+pub fn ctc_beam_decode_nbest_lm_traced(
+    logits: &[f32],
+    width: usize,
+    height: usize,
+    charset: &[char],
+    beam_size: usize,
+    nbest: usize,
+    blank: usize,
+    lm: Option<(&crate::charlm::CharLm, f64)>,
+    trace_every: usize,
+) -> (Vec<(String, f64)>, Vec<crate::wintrace::BeamStepTrace>) {
+    let mut trace = Vec::new();
+    let out = beam_impl(
+        logits,
+        width,
+        height,
+        charset,
+        beam_size,
+        nbest,
+        blank,
+        lm,
+        Some((&mut trace, trace_every.max(1))),
+    );
+    (out, trace)
+}
+
+fn beam_impl(
+    logits: &[f32],
+    width: usize,
+    height: usize,
+    charset: &[char],
+    beam_size: usize,
+    nbest: usize,
+    blank: usize,
+    lm: Option<(&crate::charlm::CharLm, f64)>,
+    mut trace: Option<(&mut Vec<crate::wintrace::BeamStepTrace>, usize)>,
+) -> Vec<(String, f64)> {
     use std::collections::HashMap;
     // Entrée de beam en log-space : pb = chemins se terminant par blank,
     // pnb = chemins se terminant par un non-blank, lm = score LM accumulé.
@@ -267,6 +319,23 @@ pub fn ctc_beam_decode_nbest_lm(
             let sb = logaddexp(b.1.pb, b.1.pnb) + b.1.lm;
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
+        // Journalisation pas à pas du beam (mode debug) : top-k à ce pas de
+        // temps, échantillonné tous les `every` pas + au dernier pas.
+        if let Some((tr, every)) = trace.as_mut() {
+            if t % *every == 0 || t + 1 == width {
+                tr.push(crate::wintrace::BeamStepTrace {
+                    t,
+                    topk: v
+                        .iter()
+                        .take(5)
+                        .map(|(p, e)| crate::wintrace::BeamHypothesis {
+                            text: p.iter().filter_map(|&i| charset.get(i)).collect(),
+                            score: logaddexp(e.pb, e.pnb),
+                        })
+                        .collect(),
+                });
+            }
+        }
         beam = v.into_iter().take(beam_w).collect();
     }
     // Classement final des N-best : LM normalisé par la longueur du préfixe.
@@ -429,6 +498,9 @@ pub struct CrnnRecognizer {
     /// Trace des sous-étapes du prétraitement (rendu → resize → normalisation)
     /// — inspecteur du pin « Rendu image » (`pintrace::RenderTrace`).
     last_trace: Option<crate::pintrace::RenderTrace>,
+    /// Trace pas à pas du dernier beam CTC décodé (top-k échantillonné) —
+    /// journalisation du décodage (`wintrace::BeamStepTrace`, mode debug).
+    last_beam_trace: Vec<crate::wintrace::BeamStepTrace>,
 }
 
 impl CrnnRecognizer {
@@ -493,6 +565,7 @@ impl CrnnRecognizer {
             last_raw: None,
             last_render_detail: String::new(),
             last_trace: None,
+            last_beam_trace: Vec::new(),
         })
     }
 
@@ -539,6 +612,7 @@ impl CrnnRecognizer {
             last_raw: None,
             last_render_detail: String::new(),
             last_trace: None,
+            last_beam_trace: Vec::new(),
         })
     }
 
@@ -573,6 +647,7 @@ impl CrnnRecognizer {
             last_raw: None,
             last_render_detail: String::new(),
             last_trace: None,
+            last_beam_trace: Vec::new(),
         })
     }
 
@@ -581,22 +656,41 @@ impl CrnnRecognizer {
     /// Les scores retournés sont les log-probabilités CTC pures. Utilisé par la
     /// fusion tardive (`recognize_strokes_nbest`) ; le beam vaut au moins 1 pour
     /// que le score soit une vraie log-prob même en mode glouton.
-    fn decode_nbest(&self, flat: &[f32], t: usize, c: usize) -> Vec<(String, f64)> {
+    fn decode_nbest(&mut self, flat: &[f32], t: usize, c: usize) -> Vec<(String, f64)> {
         let lm = self
             .opts
             .char_lm
             .as_ref()
             .map(|l| (l, self.opts.char_lm_weight));
-        ctc_beam_decode_nbest_lm(
-            flat,
-            t,
-            c,
-            &self.charset,
-            self.opts.beam_size.max(1),
-            self.opts.nbest.max(1),
-            self.blank_id,
-            lm,
-        )
+        if self.opts.beam_size > 1 {
+            // Beam tracée : journalise le top-k du beam par pas de temps
+            // échantillonnés pour le mode debug (`last_beam_trace`).
+            let (nbest, trace) = ctc_beam_decode_nbest_lm_traced(
+                flat,
+                t,
+                c,
+                &self.charset,
+                self.opts.beam_size.max(1),
+                self.opts.nbest.max(1),
+                self.blank_id,
+                lm,
+                4,
+            );
+            self.last_beam_trace = trace;
+            nbest
+        } else {
+            self.last_beam_trace.clear();
+            ctc_beam_decode_nbest_lm(
+                flat,
+                t,
+                c,
+                &self.charset,
+                1,
+                self.opts.nbest.max(1),
+                self.blank_id,
+                lm,
+            )
+        }
     }
 
     /// Décodage d'une séquence de log-probabilités [T, C] : beam CTC N-best
@@ -607,6 +701,7 @@ impl CrnnRecognizer {
         if self.opts.beam_size <= 1 {
             let g = ctc_greedy_decode(flat, t, c, &self.charset, self.blank_id);
             self.last_nbest = vec![(g.clone(), 0.0)];
+            self.last_beam_trace.clear();
             return g;
         }
         let nbest = self.decode_nbest(flat, t, c);
@@ -846,6 +941,14 @@ impl Recognizer for CrnnRecognizer {
         }
     }
 
+    fn last_beam_trace(&self) -> Option<&[crate::wintrace::BeamStepTrace]> {
+        if self.last_beam_trace.is_empty() {
+            None
+        } else {
+            Some(&self.last_beam_trace)
+        }
+    }
+
     fn set_decode_options(&mut self, opts: &DecodeOptions) {
         let mut o = opts.clone();
         // Garde le LM de caractères déjà construit (restreint au charset) si
@@ -999,6 +1102,10 @@ impl Recognizer for HybridRecognizer {
         self.inner.last_nbest()
     }
 
+    fn last_beam_trace(&self) -> Option<&[crate::wintrace::BeamStepTrace]> {
+        self.inner.last_beam_trace()
+    }
+
     fn last_render_trace(&self) -> Option<&crate::pintrace::RenderTrace> {
         self.inner.last_render_trace()
     }
@@ -1136,6 +1243,44 @@ mod tests {
         l[2 * c + 0] = 0.0;
         let s = ctc_beam_decode(&l, t, c, &charset, 8, 0);
         assert_eq!(s, "ab");
+    }
+
+    #[test]
+    fn beam_trace_logue_les_topk_par_pas_sans_changer_le_nbest() {
+        // charset: 0=blank, 1='a', 2='b' ; T=9 ; 'a' fort partout sauf t=4 ('b').
+        let charset: Vec<char> = vec!['\u{0}', 'a', 'b'];
+        let (t, c) = (9usize, 3usize);
+        let mut l = vec![-10.0f32; t * c];
+        for tt in 0..t {
+            l[tt * c + 1] = 5.0;
+        }
+        l[4 * c + 2] = 6.0;
+        let (nb_traced, trace) = ctc_beam_decode_nbest_lm_traced(&l, t, c, &charset, 8, 4, 0, None, 4);
+        let nb_plain = ctc_beam_decode_nbest_lm(&l, t, c, &charset, 8, 4, 0, None);
+        // la trace ne change pas le résultat du beam : mêmes textes, scores à
+        // 1e-4 près (l'ordre d'itération du HashMap interne varie entre appels)
+        assert_eq!(nb_traced.len(), nb_plain.len());
+        for (a, b) in nb_traced.iter().zip(nb_plain.iter()) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - b.1).abs() < 1e-4, "scores {} vs {}", a.1, b.1);
+        }
+        // 'a' fort à chaque pas, 'b' fort à t=4 -> CTC "aba"
+        assert_eq!(nb_traced[0].0, "aba");
+        // trace aux pas échantillonnés 0, 4, 8 (tous les 4 + dernier)
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].t, 0);
+        assert_eq!(trace[1].t, 4);
+        assert_eq!(trace[2].t, 8);
+        // au pas 0 le top-1 est "a", au pas 4 (où 'b' domine) c'est "ab"
+        assert_eq!(trace[0].topk[0].text, "a");
+        assert_eq!(trace[1].topk[0].text, "ab");
+        // topk trié par score décroissant (log-prob CTC)
+        for step in &trace {
+            assert!(step.topk.len() <= 5);
+            for w in step.topk.windows(2) {
+                assert!(w[0].score >= w[1].score);
+            }
+        }
     }
 
     #[test]

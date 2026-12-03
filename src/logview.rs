@@ -105,6 +105,9 @@ pub struct LogitsView {
     pub greedy_text: String,
     /// N-best du beam (tel que décodé par le reconnaisseur).
     pub nbest: Vec<(String, f64)>,
+    /// Trace pas à pas du beam CTC (top-k à pas de temps échantillonnés), si
+    /// le reconnaisseur la fournit — journalisation du décodage (mode debug).
+    pub beam_trace: Vec<crate::wintrace::BeamStepTrace>,
     /// Flags diagnostiques (tronqués à `MAX_FLAGS` ; compteurs exacts à côté).
     pub flags: Vec<LogitFlag>,
     pub n_hesitation: usize,
@@ -200,6 +203,7 @@ impl LogitsView {
             argmax_path,
             greedy_text,
             nbest: nbest.to_vec(),
+            beam_trace: Vec::new(),
             flags,
             n_hesitation,
             n_dedup,
@@ -213,7 +217,9 @@ impl LogitsView {
     pub fn from_recognizer(rec: &dyn Recognizer) -> Option<Self> {
         let (data, t, c, charset, blank) = rec.last_logits()?;
         let nbest: Vec<(String, f64)> = rec.last_nbest().unwrap_or(&[]).to_vec();
-        Some(Self::new(data, t, c, charset, blank, &nbest))
+        let mut v = Self::new(data, t, c, charset, blank, &nbest);
+        v.beam_trace = rec.last_beam_trace().unwrap_or(&[]).to_vec();
+        Some(v)
     }
 }
 

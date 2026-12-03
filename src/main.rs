@@ -17,6 +17,7 @@ use ecriture_rs::recognizer::{
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 use ecriture_rs::tablet::{self, TabletEvent};
+use ecriture_rs::wintrace::{self, BeamHypothesis, TraceLog, WindowTrace};
 use ecriture_rs::wordseg::WordSegRecognizer;
 use ecriture_rs::{doctr, lexicon, model};
 
@@ -116,6 +117,10 @@ struct InkApp {
     pipeline: PipelineUi,
     /// Fenêtre du graphe workflow ouverte ?
     wf_open: bool,
+    /// Journal de débogage des fenêtres glissantes (mode debug) : une entrée
+    /// par fenêtre envoyée au modèle, avec fusion avant/après
+    /// (`wintrace::TraceLog`).
+    wintrace: TraceLog,
 }
 
 /// Une ligne d'un fichier d'enregistrement d'input (JSONL) : soit une frame
@@ -678,6 +683,7 @@ impl InkApp {
             recorded_frames: 0,
             pipeline: PipelineUi::new(has_word_seg),
             wf_open: false,
+            wintrace: TraceLog::new(),
         }
     }
 
@@ -1125,29 +1131,100 @@ impl InkApp {
         self.sync_export_label();
     }
 
+    /// Texte global affiché : texte finalisé + hypothèse de la fenêtre en cours.
+    fn display_text(&self) -> String {
+        if self.pending_text.is_empty() {
+            self.result.clone()
+        } else if self.result.is_empty() {
+            self.pending_text.clone()
+        } else {
+            format!("{} {}", self.result, self.pending_text)
+        }
+    }
+
+    /// Ajoute au journal de débogage (`wintrace`) la fenêtre qui vient d'être
+    /// envoyée au modèle : tranche de strokes, image envoyée, top-1 par pas de
+    /// temps, top-5 du beam, texte retenu et texte global avant/après fusion.
+    /// Ne trace qu'en mode debug (le `eprintln!` de `TraceLog::push`).
+    fn push_window_trace(
+        &mut self,
+        stroke_range: (usize, usize),
+        decoded: String,
+        fused_before: String,
+        fused_after: String,
+    ) {
+        if !self.debug {
+            return;
+        }
+        let image_size = self
+            .recognizer
+            .last_input_image()
+            .map(|g| (g.width(), g.height()));
+        let top1_per_step = self
+            .recognizer
+            .last_logits()
+            .map(|(data, t, c, charset, _blank)| {
+                wintrace::top1_per_step(data, t, c, charset, 4)
+            })
+            .unwrap_or_default();
+        let beam_top5 = self
+            .recognizer
+            .last_nbest()
+            .map(|nb| {
+                nb.iter()
+                    .take(5)
+                    .map(|(s, sc)| BeamHypothesis {
+                        text: s.clone(),
+                        score: *sc,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.wintrace.push(WindowTrace {
+            window_index: 0, // réindexé par TraceLog::push
+            stroke_range,
+            image_size,
+            top1_per_step,
+            beam_top5,
+            decoded,
+            fused_before,
+            fused_after,
+        });
+    }
+
     /// Re-reconnaît la fenêtre glissante (strokes non finalisés) et REMPLACE
     /// l'hypothèse en cours : le texte se corrige en direct.
     fn recognize_window(&mut self) {
+        let range = (self.finalized, self.strokes.len());
         let pending = &self.strokes[self.finalized..];
         if pending.is_empty() {
             self.pending_text.clear();
             return;
         }
+        let before = self.display_text();
         match self.recognizer.recognize_strokes(pending) {
             Ok(text) => self.pending_text = text,
             Err(e) => self.pending_text = format!("erreur: {e:#}"),
         }
+        let decoded = self.pending_text.clone();
+        let after = self.display_text();
+        self.push_window_trace(range, decoded, before, after);
         self.update_debug();
         self.sync_export_label();
     }
 
-    /// Fige la fenêtre courante dans le texte finalisé.
+    /// Fige la fenêtre courante dans le texte finalisé, avec **fusion par plus
+    /// long suffixe commun** (`wintrace::merge_overlap`) : si la fenêtre a
+    /// chevauché des strokes déjà figés, le texte reconnu en double est
+    /// dédoublonné au lieu d'être concaténé.
     fn finalize_window(&mut self) {
+        let range = (self.finalized, self.strokes.len());
+        let before = self.display_text();
         if !self.pending_text.is_empty() {
-            if !self.result.is_empty() {
-                self.result.push(' ');
-            }
-            self.result.push_str(&self.pending_text);
+            let decoded = std::mem::take(&mut self.pending_text);
+            self.result = wintrace::merge_overlap(&self.result, &decoded);
+            let after = self.result.clone();
+            self.push_window_trace(range, decoded, before, after);
         }
         self.finalized = self.strokes.len();
         self.pending_text.clear();
@@ -1237,13 +1314,7 @@ impl InkApp {
             .online_model
             .clone()
             .unwrap_or_else(|| self.model_desc.clone());
-        let mut out_text = self.result.clone();
-        if !self.pending_text.is_empty() {
-            if !out_text.is_empty() {
-                out_text.push(' ');
-            }
-            out_text.push_str(&self.pending_text);
-        }
+        let out_text = self.display_text();
         let mut out_short: String = out_text.chars().take(48).collect();
         if out_text.chars().count() > 48 {
             out_short.push('…');
@@ -1260,7 +1331,10 @@ impl InkApp {
                 continue;
             }
             node.info = match node.step {
-                Step::Input => format!("{n_strokes} strokes"),
+                Step::Input => format!(
+                    "{n_strokes} strokes · {} fenêtres tracées",
+                    self.wintrace.windows.len()
+                ),
                 Step::Digits => format!(
                     "image 28×28 → LR · seuil {threshold:.2} — {}",
                     if en_digits { "actif" } else { "désactivé" }
@@ -1598,6 +1672,51 @@ impl InkApp {
             // Capture du tracé (souris + touch) dans le canvas.
             let now = ui.input(|i| i.time);
             let rect = response.rect;
+
+            // Mode debug : overlay des fenêtres glissantes tracées — boîte
+            // englobante de chaque paquet de strokes en couleur, avec le texte
+            // reconnu de la fenêtre à côté (diagnostic « tout fini par l ou m » :
+            // fenêtre qui coupe un glyphe, beam instable, ou fusion qui écrase).
+            if self.debug {
+                const COLORS: [egui::Color32; 6] = [
+                    egui::Color32::RED,
+                    egui::Color32::GREEN,
+                    egui::Color32::BLUE,
+                    egui::Color32::YELLOW,
+                    egui::Color32::from_rgb(255, 0, 255),
+                    egui::Color32::from_rgb(0, 255, 255),
+                ];
+                for w in &self.wintrace.windows {
+                    let s = w.stroke_range.0.min(self.strokes.len());
+                    let e = w.stroke_range.1.min(self.strokes.len());
+                    if e <= s {
+                        continue;
+                    }
+                    if let Some((min_x, min_y, max_x, max_y)) =
+                        ink::bounding_box(&self.strokes[s..e])
+                    {
+                        let wrect = egui::Rect::from_min_max(
+                            egui::pos2(rect.min.x + min_x, rect.min.y + min_y),
+                            egui::pos2(rect.min.x + max_x, rect.min.y + max_y),
+                        );
+                        let col = COLORS[w.window_index % COLORS.len()];
+                        painter.rect_stroke(
+                            wrect,
+                            2.0,
+                            egui::Stroke::new(1.5, col),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            wrect.left_top() + egui::vec2(0.0, -14.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("win {}: {:?}", w.window_index, w.decoded),
+                            egui::FontId::monospace(11.0),
+                            col,
+                        );
+                    }
+                }
+            }
+
             self.handle_pointer_input(ui, rect, now);
 
             // Tracé au stylet lu directement via evdev (winit ne remonte pas
@@ -1664,15 +1783,21 @@ impl InkApp {
             if pause > FINALIZE_PAUSE_SECS || pending > WINDOW_MAX_STROKES {
                 // fige les plus vieux strokes pour ne garder que la fenêtre
                 if pending > WINDOW_MAX_STROKES {
-                    let keep = WINDOW_MAX_STROKES / 2;
+                    // Chevauchement fixe : 30 % de la fenêtre max (au moins 1
+                    // stroke) restent dans la fenêtre suivante, pour ne pas
+                    // couper un glyphe en deux au moment du figement.
+                    let keep = wintrace::overlap_keep(WINDOW_MAX_STROKES);
                     let split = self.strokes.len() - keep;
                     let window: Vec<Stroke> = self.strokes[..split].to_vec();
+                    let before = self.display_text();
                     if let Ok(text) = self.recognizer.recognize_strokes(&window) {
                         if !text.is_empty() {
-                            if !self.result.is_empty() {
-                                self.result.push(' ');
-                            }
-                            self.result.push_str(&text);
+                            // Fusion par plus long suffixe commun : le texte
+                            // chevauché avec la fenêtre précédente n'est pas
+                            // concaténé deux fois.
+                            self.result = wintrace::merge_overlap(&self.result, &text);
+                            let after = self.display_text();
+                            self.push_window_trace((0, split), text, before, after);
                         }
                     }
                     self.finalized = split;
@@ -2341,9 +2466,47 @@ fn draw_nbest_full(ui: &mut egui::Ui, logits: Option<&LogitsView>, final_text: &
                 .max_height(430.0)
                 .show(ui, |ui| {
                     draw_nbest_compare(ui, v, final_text);
+                    draw_beam_trace(ui, v);
                 });
         }
     }
+}
+
+/// Trace pas à pas du beam CTC (journalisation du décodage, mode debug) :
+/// pour chaque pas de temps échantillonné, le top-3 des hypothèses courantes
+/// du beam avec leur score (log-prob CTC) — permet de voir si le top-1 oscille
+/// entre « l » et « m » selon les fenêtres.
+fn draw_beam_trace(ui: &mut egui::Ui, v: &LogitsView) {
+    if v.beam_trace.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(
+        egui::RichText::new(format!(
+            "beam pas à pas ({} pas échantillonnés, top-3) :",
+            v.beam_trace.len()
+        ))
+        .small()
+        .monospace(),
+    );
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for step in &v.beam_trace {
+                let hyps: Vec<String> = step
+                    .topk
+                    .iter()
+                    .take(3)
+                    .map(|b| format!("{:?} ({:.2})", b.text, b.score))
+                    .collect();
+                ui.label(
+                    egui::RichText::new(format!("t={:>3}  {}", step.t, hyps.join("  ")))
+                        .small()
+                        .monospace(),
+                );
+            }
+        });
 }
 
 /// Rejoue un fichier d'input enregistré avec --record-input dans un

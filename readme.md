@@ -26,19 +26,17 @@ rendu en image grayscale avec marges + lissage (src/ink.rs)
 CRNN CNN-BiLSTM-CTC en candle, poids chargés depuis un .pth (src/model.rs, pthrs)
         │
         ▼
-beam search CTC N-best en log-space (src/recognizer.rs) avec shallow fusion d'un
-LM de caractères uni/bigrammes pendant le beam (src/charlm.rs, construit depuis
-le lexique — inspiré de githubharald/CTCDecoder) + rescoring des N-best par
-lexique de langue (src/lexicon.rs, ~49k mots embarqués dans assets/) → texte affiché
+beam search CTC N-best en log-space (src/recognizer.rs) avec shallow fusion d'un LM de caractères uni/bigrammes pendant le beam (src/charlm.rs, construit depuis
+le lexique — inspiré de githubharald/CTCDecoder)
+         +
+rescoring des N-best par lexique de langue (src/lexicon.rs, ~49k mots embarqués dans assets/) → texte affiché
 ```
 
-Le classifieur de chiffres isolés est une régression logistique multinomiale
-(softmax 784→10) entraînée sur MNIST, en pur Rust et embarquée — inspiré de
-[sktan888/handwriting_recognition_logistic_regression](https://github.com/sktan888/handwriting_recognition_logistic_regression)
-(voir *Crédits*). Il fiabilise la détection des chiffres isolés (dates,
-montants, numéros) que le CRNN peut confondre (1/l, 0/O, 5/S) : accuracy
-~92 % sur le test MNIST complet, ~95 % sur les 100 échantillons embarqués
-(`assets/mnist-samples.bin`, test unitaire). Réentraînement hors-ligne :
+### Le classifieur de chiffres isolés 
+Le classifieur de chiffres isolésest une régression logistique multinomiale (softmax 784→10) entraînée sur MNIST, en pur Rust et embarquée — inspiré de [sktan888/handwriting_recognition_logistic_regression](https://github.com/sktan888/handwriting_recognition_logistic_regression) (voir *Crédits*). 
+Il fiabilise la détection des chiffres isolés (dates,montants, numéros) que le CRNN peut confondre (1/l, 0/O, 5/S) : 
+        - accuracy~92 % sur le test MNIST complet, ~95 % sur les 100 échantillons embarqués (`assets/mnist-samples.bin`, test unitaire). 
+Réentraînement hors-ligne :
 `cargo run --release --bin train-digits-lr -- <dossier MNIST IDX>`. Le backend
 **chiffres isolés** du menu déroulant reconnaît un glyphe unique avec ce LR.
 
